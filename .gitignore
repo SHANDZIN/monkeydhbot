@@ -1,0 +1,11 @@
+# Cookies
+cookies.txt
+
+# Download
+/downloads
+
+# PyCache
+/__pycache__
+
+# SQLite
+kang.db
