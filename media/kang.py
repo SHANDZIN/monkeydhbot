@@ -120,33 +120,67 @@ def _is_emoji_error(e):
     return "emoji" in msg and ("invalid" in msg or "unicode" in msg
                                or "expected" in msg)
 
+def _clean_username(username=None):
+    """Normaliza @username p/ usar no nome do pack (só letras, dígitos e _)."""
+    if not username:
+        return None
+    u = username.strip().lstrip("@")
+    u = re.sub(r"[^A-Za-z0-9_]", "", u).strip("_").lower()
+    if not u or not u[0].isalpha():
+        return None
+    return u
+
+
+def _fit_pack_name(prefix, uname, bot_username, index=None):
+    """Monta nome válido (<=64 chars, sem __ duplo)."""
+    bot_username = (bot_username or "").strip()
+    mid = f"{index}_{uname}" if index is not None else uname
+    name = f"{prefix}_{mid}_by_{bot_username}"
+    name = re.sub(r"__+", "_", name)
+    if len(name) > 64:
+        # corta o uname para caber no limite de 64 chars do Telegram
+        excesso = len(name) - 64
+        uname = uname[:max(1, len(uname) - excesso)].strip("_")
+        mid = f"{index}_{uname}" if index is not None else uname
+        name = re.sub(r"__+", "_", f"{prefix}_{mid}_by_{bot_username}")
+    return name
+
+
 def build_pack_name(user, bot, pack_type: str, index: int):
-    uname = user.username or f"user{user.id}"
-
-    if pack_type == "static":
-        return f"{uname}_{index}_by_{bot.username}"
-
-    if pack_type == "video":
-        return f"{uname}_video_{index}_by_{bot.username}"
-
-    raise ValueError("Tipo inválido")
+    uname = _clean_username(getattr(user, "username", None))
+    if not uname:
+        raise ValueError("Usuário sem @username — crie um username no Telegram para usar /kang")
+    prefix = "v" if pack_type == "video" else "a"
+    idx = None if index == 0 else index
+    return _fit_pack_name(prefix, uname, bot.username, idx)
 
 
 async def _resolve_pack(bot, user, me, pack_type: str):
     """Retorna (pack_name, is_new).
 
-    Port do Go syncUserPacks: nomes determinísticos por usuário
-    (a_<uid>_by_<bot>, a_0_..., vídeo com prefixo v_) + GetStickerSet
-    para redescobrir packs reais. O kang.db vira só cache — se o
-    Termux for formatado e o .db sumir, nada se perde: o pack é
-    reencontrado pelo nome em vez de duplicar.
+    Nomes determinísticos por @username (a_<user>_by_<bot>, a_0_...,
+    vídeo com prefixo v_) + GetStickerSet para redescobrir packs reais.
+    O kang.db vira só cache — se o Termux for formatado e o .db sumir,
+    nada se perde: o pack é reencontrado pelo nome em vez de duplicar.
+
+    Packs antigos no formato a_<id>_by_<bot> são reutilizados como
+    legado (para não perder figurinhas de quem já usava), mas packs
+    novos sempre usam username, nunca id.
     """
+    uname = _clean_username(getattr(user, "username", None))
+    if not uname:
+        raise ValueError("no_username")
     prefix = "v" if pack_type == "video" else "a"
-    cands = [f"{prefix}_{user.id}_by_{me.username}"]
-    cands += [f"{prefix}_{i}_{user.id}_by_{me.username}" for i in range(20)]
+    # 1) candidatos novos por username
+    cands = [_fit_pack_name(prefix, uname, me.username)]
+    cands += [_fit_pack_name(prefix, uname, me.username, i) for i in range(20)]
+    # 2) cache local tem prioridade se ainda cabe (vale p/ legado também)
     row = get_active_pack(user.id, pack_type)
     if row and row[1] < 120:
         cands.insert(0, row[0])
+    # 3) legado por id (só para reaproveitar pack antigo existente)
+    cands += [f"{prefix}_{user.id}_by_{me.username}"]
+    cands += [f"{prefix}_{i}_{user.id}_by_{me.username}" for i in range(20)]
     seen = set()
     for name in cands:
         if name in seen:
@@ -160,11 +194,14 @@ async def _resolve_pack(bot, user, me, pack_type: str):
         except Exception as e:
             low = str(e).lower()
             if "nvalid" in low or "not found" in low or "not exist" in low:
+                # Nome livre. Se for legado por id, prefere criar novo por
+                # username em vez de criar um pack novo com id.
+                if f"_{user.id}_by_" in name:
+                    continue
                 return name, True  # nome livre
             # erro de rede/outro: tenta o próximo candidato
             continue
-    uname = user.username or f"user{user.id}"
-    return f"{uname}_{int(time.time())}_by_{me.username}", True
+    return _fit_pack_name(prefix, f"{uname}{int(time.time()) % 100000}", me.username), True
 
 async def cmd_kang(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.message
@@ -176,11 +213,22 @@ async def cmd_kang(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     reply = msg.reply_to_message
     user = msg.from_user
+    if not _clean_username(getattr(user, "username", None)):
+        await msg.reply_text(
+            "❌ Você precisa ter um @username no Telegram para usar /kang.\n"
+            "Crie em Configurações → Nome de usuário e tente de novo.")
+        return
     status = await msg.reply_text("🦹‍♂️ Roubando figurinha...")
     me = None
 
     try:
-        me = await bot.get_me()
+        try:
+            me = await bot.get_me()
+        except Exception:
+            me = None
+        if me is None:
+            await status.edit_text("❌ Não consegui falar com o Telegram agora.")
+            return
 
         data = None
         filename = None
@@ -379,6 +427,14 @@ async def cmd_kang(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
 
     except Exception as e:
+        if str(e) == "no_username" or "sem @username" in str(e):
+            try:
+                await status.edit_text(
+                    "❌ Você precisa ter um @username no Telegram para usar /kang.\n"
+                    "Crie em Configurações → Nome de usuário e tente de novo.")
+            except Exception:
+                pass
+            return
         # Telegram só deixa criar/adicionar sticker set p/ quem já deu
         # /start no PV (PEER_ID_INVALID) — igual ao Go (private-start-required).
         if "PEER_ID_INVALID" in str(e):
