@@ -204,22 +204,25 @@ def _set_matches_type(s, pack_type: str):
 
 
 def _pack_candidates(user, me, pack_type: str):
-    """Lista ordenada de nomes p/ tentar (username primeiro, legado por id só p/ reaproveitar).
+    """Lista ordenada de nomes p/ sondar (username primeiro, legado por id p/ reaproveitar).
 
     Packs novos sempre usam username, nunca id. Nomes com id entram na
-    lista só para o get/add reaproveitar um pack antigo existente.
+    lista só para o get/add reaproveitar um pack antigo existente
+    (ex.: db local perdido). A ordem — base por username, cadeia legada,
+    resto por username — faz o caso comum (1-2 consultas) ser rápido e
+    garante que o pack de ontem seja reencontrado antes de criar outro.
     """
     uname = _clean_username(getattr(user, "username", None))
     if not uname:
         raise ValueError("no_username")
     prefix = "v" if pack_type == "video" else "a"
     cands = [_fit_pack_name(prefix, uname, me.username)]
-    cands += [_fit_pack_name(prefix, uname, me.username, i) for i in range(20)]
     row = get_active_pack(user.id, pack_type)
     if row and row[1] < 120:
         cands.insert(0, row[0])
     cands += [f"{prefix}_{user.id}_by_{me.username}"]
     cands += [f"{prefix}_{i}_{user.id}_by_{me.username}" for i in range(20)]
+    cands += [_fit_pack_name(prefix, uname, me.username, i) for i in range(20)]
     seen = set()
     out = []
     for n in cands:
@@ -420,6 +423,7 @@ async def cmd_kang(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         title = f"{user.first_name}'s Stickers"
         cands = _pack_candidates(user, me, pack_type)
+        first_free = None  # 1º nome livre por username (criar só se nada existir for reaproveitável)
 
         for pack_name in cands:
             is_legacy = f"_{user.id}_by_" in pack_name
@@ -429,17 +433,10 @@ async def cmd_kang(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 if not _is_not_found_error(e):
                     continue  # erro de rede/outro: tenta o próximo
                 if is_legacy:
-                    continue  # nome livre com id: prefere criar por username
-                try:
-                    await _create_with_fallback(pack_name, title)
-                except Exception as e2:
-                    if (_is_occupied_error(e2) or _is_not_found_error(e2)
-                            or _is_full_error(e2)):
-                        continue  # nome pego/ruim: tenta o próximo
-                    raise
-                save_pack(user.id, pack_type, pack_name, 1)
-                await _ok(pack_name)
-                return
+                    continue  # nome livre com id: nunca cria com id
+                if first_free is None:
+                    first_free = pack_name
+                continue  # não cria ainda: o pack antigo pode existir adiante
             # pack existe: tenta adicionar
             if len(s.stickers) >= 120:
                 continue  # cheio: tenta o próximo
@@ -463,6 +460,19 @@ async def cmd_kang(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 save_pack(user.id, pack_type, pack_name, (row[1] if row else 0) + 1)
             await _ok(pack_name)
             return
+
+        # nada reaproveitável: cria o 1º nome livre por username
+        if first_free is not None:
+            try:
+                await _create_with_fallback(first_free, title)
+                save_pack(user.id, pack_type, first_free, 1)
+                await _ok(first_free)
+                return
+            except Exception as e2:
+                if not (_is_occupied_error(e2) or _is_not_found_error(e2)
+                        or _is_full_error(e2)):
+                    raise
+                # nome pego em corrida / ruim: cai no timestamp abaixo
 
         # último recurso: nome com timestamp (sempre por username, nunca id)
         try:
