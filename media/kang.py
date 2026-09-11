@@ -336,8 +336,6 @@ async def _sync_user_packs(bot, user, me, pack_type: str, src=None):
         probes += [_fit_pack_name(prefix, uname, me.username, i) for i in range(10)]
     probes.append(f"{prefix}_{user.id}_by_{me.username}")
     probes += [f"{prefix}_{i}_{user.id}_by_{me.username}" for i in range(10)]
-    if src:
-        probes.append(src)
     seen = set()
     uniq = []
     for p in probes:
@@ -357,7 +355,20 @@ async def _sync_user_packs(bot, user, me, pack_type: str, src=None):
         return (name, len(sts))
 
     found = await asyncio.gather(*[_probe(p) for p in uniq], return_exceptions=True)
-    return [f for f in found if isinstance(f, tuple)]
+    out = [f for f in found if isinstance(f, tuple)]
+    if src and src not in seen:
+        # origem da figurinha: valida mas NÃO salva (dono só se prova no add).
+        # É assim que packs antigos fora do padrão (Usuario_timestamp_by_bot)
+        # são reencontrados ao responder uma figurinha deles.
+        try:
+            s = await bot.get_sticker_set(src)
+        except Exception:
+            s = None
+        if s is not None:
+            sts = getattr(s, "stickers", None) or []
+            if len(sts) < 120 and _set_matches_type(s, pack_type):
+                out.append((src, len(sts)))
+    return out
 
 
 async def _steal_loop(bot, user, me, pack_type: str, title, emoji, mk, extra_first=None):
@@ -643,6 +654,16 @@ async def cmd_kang(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if dname or len(usable) == 1:
             # sem ambiguidade: direto, sem menu (igual o Go com default/único)
             target = dname or usable[0][0]
+            if src and target == src:
+                # a figurinha respondida já é desse pack: só vincula, sem duplicar
+                tcount = next((c for n, c in usable if n == target), 0)
+                save_pack(user.id, pack_type, target, tcount)
+                await status.edit_text(
+                    "✅ <b>Pack reencontrado!</b>\n"
+                    "Essa figurinha já está nele — os próximos /kang vão para cá.",
+                    parse_mode="HTML",
+                    reply_markup=_done_kb(target, user.id, pack_type, False))
+                return
             name = await _steal_loop(bot, user, me, pack_type, title, emoji, mk,
                                      extra_first=[target])
             if not name:
