@@ -4,10 +4,12 @@ import html
 import time
 import shutil
 import asyncio
+import functools
 import httpx
 import tempfile
 import yt_dlp
 import subprocess
+import threading as _th
 import concurrent.futures
 from asyncio import Queue
 
@@ -58,11 +60,9 @@ USE_LOCAL_API = os.getenv("USE_LOCAL_API", "false").lower() == "true"
 MAX_UPLOAD_MB = 1900 if USE_LOCAL_API else 48
 
 
-# --- Rate limit de envio (port do Go: handlers.go waitForMediaSendSlot,
-# --- waitForGlobalSlot, parseFloodWaitError). Evita 429 com workers paralelos.
-import threading as _th
+# Rate limit de envio: evita 429 com workers paralelos.
 
-_SEND_INTERVAL = 0.2  # 200ms por chat, igual ao Go
+_SEND_INTERVAL = 0.2  # 200ms por chat
 _send_lock = _th.Lock()
 _next_allowed_by_chat = {}
 _flood_wait_until = 0.0
@@ -119,8 +119,7 @@ def _is_transient(err) -> bool:
     return any(h in msg for h in _TRANSIENT_HINTS)
 
 
-# --- Indicador "enviando vídeo..." (port do Go: SendChatAction antes do envio).
-# --- A action expira em ~5s, então um loop renova até o fim do download.
+# Indicador "enviando vídeo...": a action expira em ~5s, o loop renova até o fim.
 async def _chat_action_loop(bot, chat_id, action):
     try:
         while True:
@@ -258,7 +257,7 @@ async def cookies_doc_handler(update, context):
 
 
 def truncate_caption(text, limit=1024):
-    """Corta legenda no limite do Telegram sem quebrar palavra (port do Go)."""
+    """Corta legenda no limite do Telegram sem quebrar palavra."""
     if not text or len(text) <= limit:
         return text or ""
     cut = (text[:limit - 3] + "...")
@@ -282,9 +281,6 @@ def resize_thumb_file(path, max_side=320, max_kb=190):
     except Exception as e:
         print(f"⚠️ thumb resize falhou: {str(e)[:100]}")
         return path  # tenta original mesmo assim
-
-
-import functools
 
 
 def has_aria2c() -> bool:
@@ -341,7 +337,6 @@ def base_ydl_opts(extra=None) -> dict:
         'retries': 5 if IS_TERMUX else 3,
         'socket_timeout': 30 if IS_TERMUX else 20,
         'noprogress': True,
-        # Wifi rápido: paralelismo cheio, igual ao desktop.
         'concurrent_fragment_downloads': N_FRAGMENTS,
         'buffersize': 1024 * 1024,
         'http_chunk_size': None,
@@ -515,14 +510,12 @@ def _pick_format(info, mode, cap_h, can_merge):
     """Escolhe o formato UMA vez a partir da lista (sem baixar).
 
     Retorna (format_spec, descricao, est_mb). Nunca retorna DASH só-vídeo
-    (o bug do Insta mudo): sem progressivo com áudio, vai de merge bv+ba.
+    (vídeo mudo): sem progressivo com áudio, vai de merge bv+ba.
     """
     fmts = info.get('formats') or []
 
     if mode == 'audio':
-        # Só faixa de ÁUDIO real: exige acodec + URL direta + container
-        # de áudio. Sem isso o picker pegava storyboard `mhtml` (vcodec
-        # none, sem som) e o bot enviava arquivo quebrado.
+        # Só faixa de ÁUDIO real (exclui storyboard mhtml, que não tem som).
         cands = [f for f in fmts
                  if (f.get('vcodec') or 'none') == 'none'
                  and (f.get('acodec') or 'none') != 'none'
@@ -682,7 +675,7 @@ async def process_download(update, context, url, status_msg, mode, resolution, t
                 pass
             stop_action()
 
-        # FASE 1 — extrai metadados SEM baixar (1x; antes eram até 6 extracts).
+        # FASE 1 — extrai metadados SEM baixar (1x).
         last_err = ""
         info = None
         for attempt in (1, 2):
@@ -722,7 +715,7 @@ async def process_download(update, context, url, status_msg, mode, resolution, t
             dur0 = 0
         print(f"📦 formato escolhido: {desc} ~{est_mb:.1f}MB p/ modo={mode} | url={url}")
 
-        # Fail-fast ANTES de baixar (substitui o precheck do /yt — era um 2º extract).
+        # Fail-fast ANTES de baixar.
         if est_mb > MAX_UPLOAD_MB and not _fits_budget(est_mb, dur0, mode):
             await edit_status(status_msg,
                 f"❌ Grande demais (~{est_mb:.0f}MB > {MAX_UPLOAD_MB}MB) mesmo comprimindo.")
@@ -905,7 +898,7 @@ async def process_download(update, context, url, status_msg, mode, resolution, t
 
                 m = await send_with_retry(_send_video, chat_id, "envio vídeo")
                 await _marca_tempo(m, t0, t_dl)
-            # alimenta o cache do fastpath (= media-cache do Go): próx. vez é instantâneo
+            # alimenta o cache do fastpath: próx. vez é instantâneo
             try:
                 from media.fastpath import set_cached
                 if mode == 'audio' and getattr(m, 'audio', None):

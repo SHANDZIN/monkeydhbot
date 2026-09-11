@@ -17,6 +17,7 @@ from media.downloader import (
     base_ydl_opts, md_esc, edit_status, user_flood_map,
     download_queue, active_downloads, cancel_tokens,
     FLOOD_THRESHOLD, MAX_BURST, pool_busca, USE_LOCAL_API, txt,
+    send_with_retry,
 )
 from media.fastpath import get_cached_kind
 
@@ -335,7 +336,7 @@ async def youtube_button_handler(update: Update, context: ContextTypes.DEFAULT_T
             res = data[3] if len(data) > 3 else "720"
             chat_id = update.effective_chat.id
 
-            # 1) cache file_id (port Go trySendCachedYoutubeMedia): reenvio instantâneo
+            # cache file_id: reenvio instantâneo
             fid = get_cached_kind(url, kind)
             if fid:
                 try:
@@ -353,8 +354,7 @@ async def youtube_button_handler(update: Update, context: ContextTypes.DEFAULT_T
                 except Exception:
                     pass  # file_id morto — segue p/ download
 
-            # Fail-fast de tamanho agora é dentro do worker (extract-once):
-            # ele barra ANTES de baixar, sem o extract extra que o precheck fazia.
+            # fail-fast de tamanho é dentro do worker (antes de baixar)
             active_downloads.add(url)
             try:
                 await query.edit_message_caption("⚡ Na fila! Aguarde o download. 🙏")

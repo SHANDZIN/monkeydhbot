@@ -67,6 +67,7 @@ def save_pack(user_id: int, pack_type: str, pack_name: str, count: int):
     conn.commit()
     conn.close()
 
+
 def resize_static(raw: bytes) -> bytes:
     img = Image.open(io.BytesIO(raw)).convert("RGBA")
     w, h = img.size
@@ -79,11 +80,7 @@ def resize_static(raw: bytes) -> bytes:
 
 
 def video_to_webm(inp: str, out: str):
-    """Converte p/ sticker .webm ≤256KB (escada de perfis, port do Go).
-
-    O Go tenta 500k@30fps → 120k@10fps até caber; antes era 1 tentativa
-    crf32 e desistia. Levanta ValueError se nem o menor perfil couber.
-    """
+    """Converte p/ sticker .webm ≤256KB (escada de perfis até caber)."""
     profiles = [(30, "500k"), (24, "350k"), (20, "280k"),
                 (15, "180k"), (10, "120k")]
     last = 0
@@ -127,6 +124,7 @@ def _is_emoji_error(e):
     return "emoji" in msg and ("invalid" in msg or "unicode" in msg
                                or "expected" in msg)
 
+
 def _clean_username(username=None):
     """Normaliza @username p/ usar no nome do pack (só letras, dígitos e _)."""
     if not username:
@@ -145,21 +143,11 @@ def _fit_pack_name(prefix, uname, bot_username, index=None):
     name = f"{prefix}_{mid}_by_{bot_username}"
     name = re.sub(r"__+", "_", name)
     if len(name) > 64:
-        # corta o uname para caber no limite de 64 chars do Telegram
         excesso = len(name) - 64
         uname = uname[:max(1, len(uname) - excesso)].strip("_")
         mid = f"{index}_{uname}" if index is not None else uname
         name = re.sub(r"__+", "_", f"{prefix}_{mid}_by_{bot_username}")
     return name
-
-
-def build_pack_name(user, bot, pack_type: str, index: int):
-    uname = _clean_username(getattr(user, "username", None))
-    if not uname:
-        raise ValueError("Usuário sem @username — crie um username no Telegram para usar /kang")
-    prefix = "v" if pack_type == "video" else "a"
-    idx = None if index == 0 else index
-    return _fit_pack_name(prefix, uname, bot.username, idx)
 
 
 def del_pack(user_id: int, pack_type: str, pack_name: str):
@@ -247,13 +235,10 @@ def _set_matches_type(s, pack_type: str):
 
 
 def _pack_candidates(user, me, pack_type: str):
-    """Lista ordenada de nomes p/ sondar (username primeiro, legado por id p/ reaproveitar).
+    """Nomes p/ sondar: base por username, cadeia legada por id, resto por username.
 
-    Packs novos sempre usam username, nunca id. Nomes com id entram na
-    lista só para o get/add reaproveitar um pack antigo existente
-    (ex.: db local perdido). A ordem — base por username, cadeia legada,
-    resto por username — faz o caso comum (1-2 consultas) ser rápido e
-    garante que o pack de ontem seja reencontrado antes de criar outro.
+    Packs novos usam username, nunca id. Nomes com id só reaproveitam
+    packs antigos (db perdido). A ordem deixa o caso comum em 1-2 consultas.
     """
     uname = _clean_username(getattr(user, "username", None))
     if not uname:
@@ -299,12 +284,7 @@ def _remember_pending(chat_id, msg_id, payload):
 
 
 async def _sync_user_packs(bot, user, me, pack_type: str, src=None):
-    """Gerencia os packs na hora do kang (espelha o Go: syncUserPacks + validate).
-
-    Valida as linhas do db (apaga as mortas) e, se não sobrar nada válido,
-    redescobre packs existentes no Telegram em paralelo (username, legado
-    por id e origem da figurinha) e salva. Retorna [(name, count)].
-    """
+    """Valida o db (apaga linhas mortas) e redescobre packs se não sobrar nada."""
     rows = [n for t, n, _c in list_packs(user.id) if t == pack_type]
 
     async def _check(name):
@@ -357,9 +337,7 @@ async def _sync_user_packs(bot, user, me, pack_type: str, src=None):
     found = await asyncio.gather(*[_probe(p) for p in uniq], return_exceptions=True)
     out = [f for f in found if isinstance(f, tuple)]
     if src and src not in seen:
-        # origem da figurinha: valida mas NÃO salva (dono só se prova no add).
-        # É assim que packs antigos fora do padrão (Usuario_timestamp_by_bot)
-        # são reencontrados ao responder uma figurinha deles.
+        # origem da figurinha: valida mas não salva (dono só se prova no add)
         try:
             s = await bot.get_sticker_set(src)
         except Exception:
@@ -411,7 +389,7 @@ async def _steal_loop(bot, user, me, pack_type: str, title, emoji, mk, extra_fir
             if not _is_not_found_error(e):
                 continue
             if is_legacy:
-                continue
+                continue  # nunca cria pack novo com id
             if first_free is None:
                 first_free = pack_name
             continue
@@ -424,7 +402,7 @@ async def _steal_loop(bot, user, me, pack_type: str, title, emoji, mk, extra_fir
         except Exception as e:
             if (_is_not_found_error(e) or _is_occupied_error(e)
                     or _is_full_error(e)):
-                del_pack(user.id, pack_type, pack_name)
+                del_pack(user.id, pack_type, pack_name)  # dono diferente/sumiu/encheu
                 continue
             raise
         try:
@@ -481,7 +459,7 @@ async def _create_new(bot, user, me, pack_type: str, title, emoji, mk):
         seen.add(name)
         try:
             await bot.get_sticker_set(name)
-            continue  # existe: próximo
+            continue
         except Exception as e:
             if not _is_not_found_error(e):
                 continue
@@ -495,6 +473,7 @@ async def _create_new(bot, user, me, pack_type: str, title, emoji, mk):
         save_pack(user.id, pack_type, name, 1)
         return name
     return None
+
 
 def _done_kb(name, uid, pack_type, show_switch):
     rows = [[InlineKeyboardButton(
@@ -625,7 +604,7 @@ async def cmd_kang(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await status.edit_text("❌ Tipo de mídia não suportado.")
             return
 
-        # Emoji do comando tem prioridade: /kang 😎 (port do Go extractEmojis)
+        # Emoji do /kang tem prioridade sobre o da mídia
         cmd_emo = extract_emojis(" ".join(context.args or []))
         if cmd_emo:
             emoji = cmd_emo[0]
@@ -634,8 +613,6 @@ async def cmd_kang(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await status.edit_text("❌ Sticker animado excede 256KB.")
             return
 
-        # Gerencia os packs na hora do kang (igual o Go): valida, redescobre,
-        # kanga direto se houver pack único/padrão; menu só se houver escolha real.
         src = getattr(reply.sticker, "set_name", None) if reply.sticker else None
         try:
             valid = await _sync_user_packs(bot, user, me, pack_type, src)
@@ -645,17 +622,16 @@ async def cmd_kang(update: Update, context: ContextTypes.DEFAULT_TYPE):
         dflt = get_default_pack(user.id, pack_type)
         dname = dflt if dflt and any(n == dflt for n, _ in usable) else None
         if not dname and dflt:
-            clear_default_pack(user.id, pack_type)  # padrão sumiu/encheu
+            clear_default_pack(user.id, pack_type)
 
         def mk(emo):
             return _mk_input(data, filename, pack_type, emo)
 
         title = f"{user.first_name}'s Stickers"
         if dname or len(usable) == 1:
-            # sem ambiguidade: direto, sem menu (igual o Go com default/único)
             target = dname or usable[0][0]
             if src and target == src:
-                # a figurinha respondida já é desse pack: só vincula, sem duplicar
+                # figurinha já é desse pack: só vincula, sem duplicar
                 tcount = next((c for n, c in usable if n == target), 0)
                 save_pack(user.id, pack_type, target, tcount)
                 await status.edit_text(
@@ -677,7 +653,6 @@ async def cmd_kang(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 reply_markup=_done_kb(name, user.id, pack_type, show_sw))
             return
         if not usable:
-            # nenhum pack: cria direto (igual o Go)
             name = await _create_new(bot, user, me, pack_type, title, emoji, mk)
             if not name:
                 await status.edit_text(
@@ -688,7 +663,7 @@ async def cmd_kang(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 parse_mode="HTML",
                 reply_markup=_done_kb(name, user.id, pack_type, False))
             return
-        # vários packs sem padrão: menu de escolha (showKangPackSelection do Go)
+        # vários packs sem padrão: menu de escolha
         rows = []
         for i, (nm, qtd) in enumerate(usable[:10]):
             label = nm
@@ -726,8 +701,7 @@ async def cmd_kang(update: Update, context: ContextTypes.DEFAULT_TYPE):
             except Exception:
                 pass
             return
-        # Telegram só deixa criar/adicionar sticker set p/ quem já deu
-        # /start no PV (PEER_ID_INVALID) — igual ao Go (private-start-required).
+        # o Telegram exige /start no PV p/ criar pack (PEER_ID_INVALID)
         if "PEER_ID_INVALID" in str(e):
             try:
                 username = (me.username if me and me.username
@@ -772,7 +746,7 @@ async def callback_kang(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     act = query.data[3:]
     if act.startswith("c_"):
-        # 🔀 Trocar pack: limpa o padrão (sem estado pendente; dono vai no botão)
+        # 🔀 desfaz o padrão (dono vai no botão, sem estado pendente)
         parts = act.split("_")
         try:
             owner = int(parts[1])
@@ -824,7 +798,7 @@ async def callback_kang(update: Update, context: ContextTypes.DEFAULT_TYPE):
             idx = None
         elif act.startswith("d_"):
             idx = int(act[2:])
-            set_as_default = True  # ⭐ = sempre usar este
+            set_as_default = True
         else:
             idx = int(act)
     except (ValueError, TypeError):

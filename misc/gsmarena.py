@@ -1,7 +1,7 @@
-"""Consulta de celulares no GSMArena (port de reference2/PyMouse).
+"""Consulta de celulares no GSMArena.
 
 Uso: /gsm <nome> — ex. /gsm s23 ultra
-Scrape de https://m.gsmarena.com (mesmos endpoints/seletores do Go).
+Scrape de https://m.gsmarena.com.
 """
 import html
 import re
@@ -16,7 +16,7 @@ from telegram.ext import ContextTypes
 BASE = "https://m.gsmarena.com/%s"
 SEARCH_URL = "results.php3?sQuickSearch=yes&sName=%s"
 DEVICE_URL = "%s.php"
-PER_PAGE = 9  # igual ao Go
+PER_PAGE = 9
 
 HEADERS = {
     "accept-language": "en-US,en;q=0.9",
@@ -24,7 +24,7 @@ HEADERS = {
     "referer": "https://m.gsmarena.com",
 }
 
-# sid -> {results, owner, ts} (igual ao searchCache de 15min do Go)
+# sid -> {results, owner, ts}, expira em 15min
 _searches = {}
 
 

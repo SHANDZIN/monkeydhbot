@@ -54,7 +54,7 @@ def set_cached(url, file_id, kind="video"):
     try:
         conn = _db()
         try:
-            # limpa expirados junto (o get só ignorava, mas nunca apagava)
+            # limpa expirados junto
             conn.execute("DELETE FROM cache WHERE ts < ?", (time.time() - CACHE_TTL,))
             conn.execute(
                 "INSERT INTO cache (url, file_id, kind, ts) VALUES (?,?,?,?) "
@@ -223,7 +223,7 @@ def _extract_direct_sync(url, cookiefile=None):
                         ebest = (score, u)
                 if ebest:
                     return ebest[1]
-                continue  # este item só tem DASH → tenta próximo
+                continue
             if (e.get("url") or "").startswith("http"):
                 return e.get("url")
     return None
@@ -258,7 +258,7 @@ async def try_fast_send(msg, url):
                 await msg.reply_video(video=file_id, supports_streaming=True)
             return True
         except Exception:
-            pass  # file_id expirado — segue p/ direct
+            pass
 
     cookiefile = None
     for p in (os.path.join(BASE, "cookies.txt"),
