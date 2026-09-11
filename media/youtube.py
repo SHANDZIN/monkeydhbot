@@ -1,0 +1,382 @@
+import os
+import re
+import uuid
+import time
+import asyncio
+import httpx
+import yt_dlp
+from telegram import (
+    Update,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    InputMediaPhoto,
+)
+from telegram.ext import ContextTypes
+from dotenv import load_dotenv
+from media.downloader import (
+    base_ydl_opts, md_esc, edit_status, user_flood_map,
+    download_queue, active_downloads, cancel_tokens,
+    FLOOD_THRESHOLD, MAX_BURST, pool_busca, USE_LOCAL_API, txt,
+)
+from media.fastpath import get_cached_kind
+
+load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"), override=True)
+YOUTUBE_API_KEY = (os.getenv("YOUTUBE_API_KEY") or "").strip().strip("'\"")
+
+
+async def yt_search_ydl(target):
+    loop = asyncio.get_running_loop()
+
+    def _search(opts):
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            return ydl.extract_info(target, download=False)
+
+    try:
+        return await loop.run_in_executor(
+            pool_busca, _search, base_ydl_opts({'extract_flat': True})
+        )
+    except Exception as e_cookies:
+        print(f"Busca com cookies falhou ({str(e_cookies)[:120]}), tentando sem cookies...")
+        opts_nocookies = base_ydl_opts({'extract_flat': True})
+        opts_nocookies.pop('cookiefile', None)
+        return await loop.run_in_executor(pool_busca, _search, opts_nocookies)
+
+
+async def yt_search_api(query, max_results=10):
+    params = {
+        'part': 'snippet', 'type': 'video',
+        'maxResults': max_results, 'q': query, 'key': YOUTUBE_API_KEY,
+    }
+    async with httpx.AsyncClient(timeout=20) as client:
+        r = await client.get('https://www.googleapis.com/youtube/v3/search', params=params)
+        r.raise_for_status()
+        data = r.json()
+    if 'error' in data:
+        raise RuntimeError(str(data['error'])[:200])
+    out = []
+    for it in data.get('items', []):
+        vid = (it.get('id') or {}).get('videoId')
+        sn = it.get('snippet') or {}
+        if not vid:
+            continue
+        thumbs = sn.get('thumbnails') or {}
+        turl = ((thumbs.get('high') or thumbs.get('medium') or thumbs.get('default')) or {}).get('url', '')
+        out.append({
+            'id': vid,
+            'title': sn.get('title', 'Sem título'),
+            'uploader': sn.get('channelTitle', 'Desconhecido'),
+            'thumbnails': [{'url': turl}] if turl else [],
+        })
+    return out
+
+
+async def api_selftest():
+    try:
+        async with httpx.AsyncClient(timeout=15) as client:
+            r = await client.get(
+                'https://www.googleapis.com/youtube/v3/videos',
+                params={'part': 'snippet', 'id': 'dQw4w9WgXcQ', 'key': YOUTUBE_API_KEY})
+            data = r.json()
+        if data.get('items'):
+            print("🔑 API selftest: OK")
+        else:
+            print(f"🔑 API selftest: resposta estranha: {str(data)[:120]}")
+    except Exception as e:
+        print(f"🔑 API selftest FALHOU: {str(e)[:200]}")
+
+
+async def cmd_yt(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    now = time.time()
+
+    u_data = user_flood_map.get(user_id, {'count': 0, 'last_seen': 0})
+    if now - u_data['last_seen'] < FLOOD_THRESHOLD: u_data['count'] += 1
+    else: u_data['count'] = 1
+    u_data['last_seen'] = now
+    user_flood_map[user_id] = u_data
+    if u_data['count'] > MAX_BURST:
+        try:
+            await update.message.reply_text("⏳ Aguarde alguns segundos entre um comando /yt e outro.")
+        except Exception:
+            pass
+        return
+
+    if not context.args:
+        await update.message.reply_text("💡 Use: `/yt nome da musica` ou `link`")
+        return
+
+    query = " ".join(context.args)
+    status = await update.message.reply_text("🔍 Buscando...")
+
+    try:
+        if query.startswith("http"):
+            info = await yt_search_ydl(query)
+            results = info.get('entries', [info])
+            used_query = query
+        else:
+            variants = [query]
+            _w = query.split()
+            while len(_w) > 1:
+                _w = _w[:-1]
+                variants.append(" ".join(_w))
+            results = []
+            used_query = query
+            last_search_err = None
+            for q in variants:
+                try:
+                    if YOUTUBE_API_KEY:
+                        try:
+                            cand = await yt_search_api(q)
+                        except Exception as e_api:
+                            print(f"Data API falhou ({str(e_api)[:150]}), caindo p/ yt-dlp...")
+                            info = await yt_search_ydl(f"ytsearch10:{q}")
+                            cand = info.get('entries', [])
+                    else:
+                        info = await yt_search_ydl(f"ytsearch10:{q}")
+                        cand = info.get('entries', [])
+                    cand = [r for r in cand if r and r.get('id')]
+                    if cand:
+                        results = cand
+                        used_query = q
+                        break
+                    print(f"Busca '{q}' sem resultados, encurtando...")
+                except Exception as e_q:
+                    last_search_err = e_q
+                    print(f"Busca '{q}' falhou: {str(e_q)[:120]}")
+                    continue
+            if not results and last_search_err is not None:
+                raise last_search_err
+
+        results = [r for r in results if r and r.get('id')]
+        for r in results:
+            if isinstance(r, dict):
+                if r.get('title'):
+                    r['title'] = txt(r['title'])
+                if r.get('uploader'):
+                    r['uploader'] = txt(r['uploader'])
+
+        if not results:
+            await status.edit_text(
+                "❌ Nada encontrado. O YouTube pode estar bloqueando buscas sem login.\n"
+                "👉 Se for link direto, tente `/yt <link>`.\n"
+                "🍪 Se persistir, adicione um `cookies.txt` válido na pasta do bot."
+            )
+            return
+
+        sid = str(uuid.uuid4())[:8]
+        context.user_data[f'search_{sid}'] = {'results': results, 'owner': user_id}
+
+        await status.delete()
+        item = results[0]
+        thumbs = item.get('thumbnails') or [{}]
+        thumb_url = thumbs[-1].get('url', "") if thumbs else ""
+        if not thumb_url and item.get('id'):
+            thumb_url = f"https://i.ytimg.com/vi/{item.get('id')}/hqdefault.jpg"
+        caption = f"🎵 **{md_esc((item.get('title') or 'Sem título')[:200])}**\n👤 {md_esc(item.get('uploader', 'Desconhecido'))}"
+        if not query.startswith("http") and used_query != query:
+            caption += f"\n🔎 Nada para \"{query[:60]}\", mostrando \"{used_query}\""
+        await update.message.reply_photo(
+            photo=thumb_url,
+            caption=caption,
+            reply_markup=get_slide_keyboard(0, len(results), sid),
+            parse_mode='Markdown'
+        )
+    except Exception as e:
+        err = str(e)[:600]
+        print(f"Erro busca: {err}")
+        low = err.lower()
+
+        async def _responder_erro(texto, com_markdown=False):
+            try:
+                if com_markdown:
+                    await status.edit_text(texto, parse_mode='Markdown')
+                else:
+                    await status.edit_text(texto)
+            except Exception as e_edit:
+                print(f"edit do erro falhou ({e_edit}), mandando msg nova")
+                try:
+                    await update.message.reply_text(texto, parse_mode='Markdown' if com_markdown else None)
+                except Exception:
+                    pass
+
+        if "sign in" in low or "bot" in low or "cookies" in low or "login" in low:
+            await _responder_erro(
+                "❌ YouTube bloqueou a busca (anti-bot).\n\n"
+                "🍪 **Solução:** coloque um `cookies.txt` na pasta do bot:\n"
+                "1. No PC, instale a extensão 'Get cookies.txt LOCALLY'\n"
+                "2. Logue no youtube.com, exporte, salve como `cookies.txt` ao lado do `main.py`\n"
+                "3. Reinicie o bot e tente de novo com link direto.",
+                com_markdown=True,
+            )
+        elif "wrong type" in low:
+            await _responder_erro("❌ Não encontrado.")
+        else:
+            await _responder_erro(f"❌ Erro na busca: `{err[:300]}`", com_markdown=True)
+
+
+def get_slide_keyboard(index, total, sid, state="main"):
+    kb = []
+    if state == "main":
+        nav = []
+        nav.append(InlineKeyboardButton("⬅️", callback_data=f"nav:{index-1}:{sid}") if index > 0 else InlineKeyboardButton("⏹️", callback_data="noop"))
+        nav.append(InlineKeyboardButton(f"{index+1}/{total}", callback_data="noop"))
+        nav.append(InlineKeyboardButton("➡️", callback_data=f"nav:{index+1}:{sid}") if index < total-1 else InlineKeyboardButton("⏹️", callback_data="noop"))
+        kb.append(nav)
+        kb.append([InlineKeyboardButton("🎵 Áudio", callback_data=f"dl_a:{index}:{sid}"),
+                   InlineKeyboardButton("🎬 Vídeo", callback_data=f"ask_v:{index}:{sid}")])
+    elif state == "video_res":
+        kb.append([InlineKeyboardButton("1080p", callback_data=f"dl_v:{index}:{sid}:1080"),
+                   InlineKeyboardButton("720p", callback_data=f"dl_v:{index}:{sid}:720")])
+        kb.append([InlineKeyboardButton("🔙 Voltar", callback_data=f"back:{index}:{sid}")])
+
+    kb.append([InlineKeyboardButton("❌ Fechar", callback_data=f"cancel:0:{sid}")])
+    return InlineKeyboardMarkup(kb)
+
+
+async def youtube_button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if not query or not query.data:
+        return
+    data = query.data.split(':')
+    action = data[0]
+    if action == "noop":
+        try:
+            await query.answer()
+        except Exception:
+            pass
+        return
+
+    if action == "ytx":
+        token = data[1] if len(data) > 1 else ""
+        entry = cancel_tokens.get(token)
+        if entry is None:
+            await query.answer("Esse download já saiu da fila.")
+            return
+        if query.from_user.id != entry['owner']:
+            await query.answer("Só quem pediu pode cancelar.")
+            return
+        cancel_tokens.pop(token, None)
+        tup = entry['job']
+        try:
+            download_queue._queue.remove(tup)
+            active_downloads.discard(tup[2])
+            await edit_status(tup[3], "❌ Download cancelado por você.")
+            await query.answer("Download cancelado.")
+        except ValueError:
+            await query.answer("Já está baixando — não é mais possível cancelar.", show_alert=True)
+        except Exception as e:
+            print(f"Erro cancelar: {e}")
+            await query.answer("Não consegui cancelar.")
+        return
+
+    sid = data[2] if len(data) > 2 else None
+    session = context.user_data.get(f'search_{sid}') if sid else None
+
+    if not session or query.from_user.id != session['owner']:
+        await query.answer("❌ Acesso negado ou busca expirada. Faça um /yt novo.", show_alert=True)
+        return
+
+    if action == "cancel":
+        try:
+            await query.message.delete()
+        except Exception:
+            pass
+        try:
+            await query.answer()
+        except Exception:
+            pass
+        return
+
+    try:
+        index = int(data[1])
+    except (ValueError, IndexError):
+        await query.answer("❌ Índice inválido.")
+        return
+
+    results = session['results']
+    if not 0 <= index < len(results):
+        await query.answer("❌ Item expirado.", show_alert=True)
+        return
+    item = results[index]
+    vid = item.get('id') or ""
+    page = item.get('webpage_url') or ""
+    if page.startswith("http"):
+        url = page
+    elif vid.startswith("http"):
+        url = vid
+    elif len(vid) == 11 and re.match(r'^[A-Za-z0-9_-]+$', vid):
+        url = f"https://www.youtube.com/watch?v={vid}"
+    else:
+        url = None
+    if not url:
+        await query.answer("❌ Não consegui resolver esse link.", show_alert=True)
+        return
+
+    try:
+        if action in ['nav', 'back']:
+            thumbs = item.get('thumbnails') or [{}]
+            t_url = thumbs[-1].get('url', "") if thumbs else ""
+            if not t_url and vid:
+                t_url = f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg"
+            media = InputMediaPhoto(t_url or "https://i.ytimg.com/vi/placeholder/hqdefault.jpg",
+                                    caption=f"🎵 **{md_esc((item.get('title') or 'Sem título')[:200])}**\n👤 {md_esc(item.get('uploader', 'Desconhecido'))}",
+                                    parse_mode='Markdown')
+            await query.edit_message_media(media, reply_markup=get_slide_keyboard(index, len(results), sid, "main"))
+
+        elif action == 'ask_v':
+            await query.edit_message_reply_markup(get_slide_keyboard(index, len(results), sid, "video_res"))
+
+        elif action in ['dl_a', 'dl_v']:
+            if url in active_downloads:
+                await query.answer("Este vídeo já está sendo processado.", show_alert=True)
+                return
+            mode = 'audio' if action == 'dl_a' else 'video'
+            kind = 'audio' if mode == 'audio' else 'video'
+            res = data[3] if len(data) > 3 else "720"
+            chat_id = update.effective_chat.id
+
+            # 1) cache file_id (port Go trySendCachedYoutubeMedia): reenvio instantâneo
+            fid = get_cached_kind(url, kind)
+            if fid:
+                try:
+                    if kind == 'audio':
+                        await send_with_retry(
+                            lambda: query.message.reply_audio(audio=fid),
+                            chat_id, "reenvio áudio")
+                    else:
+                        await send_with_retry(
+                            lambda: query.message.reply_video(
+                                video=fid, supports_streaming=True),
+                            chat_id, "reenvio vídeo")
+                    await query.answer("⚡ Do cache!")
+                    return
+                except Exception:
+                    pass  # file_id morto — segue p/ download
+
+            # Fail-fast de tamanho agora é dentro do worker (extract-once):
+            # ele barra ANTES de baixar, sem o extract extra que o precheck fazia.
+            active_downloads.add(url)
+            try:
+                await query.edit_message_caption("⚡ Na fila! Aguarde o download. 🙏")
+            except Exception:
+                pass
+
+            tup = (update, context, url, query.message, mode, res, item.get('title', 'media'))
+            await download_queue.put(tup)
+            ctok = uuid.uuid4().hex[:6]
+            cancel_tokens[ctok] = {'job': tup, 'owner': query.from_user.id}
+            if len(cancel_tokens) > 200:
+                cancel_tokens.pop(next(iter(cancel_tokens)), None)
+            try:
+                await query.edit_message_reply_markup(InlineKeyboardMarkup(
+                    [[InlineKeyboardButton("❌ Cancelar download", callback_data=f"ytx:{ctok}")]]
+                ))
+            except Exception:
+                pass
+
+    except Exception as e:
+        print(f"Erro Callback: {e}")
+    try:
+        await query.answer()
+    except Exception:
+        pass

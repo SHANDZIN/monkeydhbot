@@ -1,9 +1,4 @@
-"""Jogo da Velha via botões inline (tudo por botão, sem comandos extras).
-
-/jogar abre o menu: Versus (2 pessoas), Solo (3 dificuldades),
-Placar (com voltar) e Cancelar. Revanche troca X/O; Desistir dá W.O.
-O bot arbitra: vez, casa ocupada, vitória, empate e placar.
-"""
+"""Jogo da velha inline: versus, solo e placar."""
 import os
 import re
 import time
@@ -14,9 +9,9 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
 
 WINS = (
-    (0, 1, 2), (3, 4, 5), (6, 7, 8),  # linhas
-    (0, 3, 6), (1, 4, 7), (2, 5, 8),  # colunas
-    (0, 4, 8), (2, 4, 6),             # diagonais
+    (0, 1, 2), (3, 4, 5), (6, 7, 8),
+    (0, 3, 6), (1, 4, 7), (2, 5, 8),
+    (0, 4, 8), (2, 4, 6),
 )
 MARKS = {'X': '❌', 'O': '⭕', ' ': '⬜'}
 DIFFS = {'facil': 'Fácil 🙂', 'normal': 'Normal 😐', 'impossivel': 'Impossível 💀'}
@@ -54,10 +49,8 @@ def _vencedor(board):
     return None
 
 
-# ================= PLACAR =================
-
 def _db():
-    conn = sqlite3.connect(DB_VELHA)
+    conn = sqlite3.connect(DB_VELHA, timeout=15)
     conn.execute(
         "CREATE TABLE IF NOT EXISTS placar "
         "(user_id INTEGER PRIMARY KEY, nome TEXT, v INTEGER DEFAULT 0, "
@@ -81,7 +74,6 @@ def _reg(uid, nome, col):
 
 
 def _apos_jogada(g):
-    """Avalia tabuleiro: vitória / empate / troca o turno. Registra placar."""
     v = _vencedor(g['board'])
     if v:
         g['status'] = 'over'
@@ -97,14 +89,12 @@ def _apos_jogada(g):
         g['status'] = 'over'
         g['resultado'] = (f"⭕❌ **Jogo da Velha**\n"
                           f"❌ {g['x_nome']}  vs  {g['o_nome']} ⭕\n\n"
-                          f"🤝 **Empate!** Ninguém vacilou.")
+                           f"🤝 **Empate!** Bom jogo.")
         _reg(g['x_id'], g['x_nome'], 'e')
         _reg(g['o_id'], g['o_nome'], 'e')
     else:
         g['turn'] = 'O' if g['turn'] == 'X' else 'X'
 
-
-# ================= BOT (minimax) =================
 
 def _minimax(board, is_max, me, opp):
     v = _vencedor(board)
@@ -142,8 +132,6 @@ def _bot_move(g):
             opts.append(i)
     return random.choice(opts)
 
-
-# ================= TEXTO / TECLADO =================
 
 def _texto(g):
     if g['status'] == 'menu':
@@ -219,10 +207,7 @@ def _texto_placar():
     return "\n".join(linhas)
 
 
-# ================= COMANDOS =================
-
 async def cmd_velha(update: Update, context: ContextTypes.DEFAULT_TYPE, query=None):
-    """Com query (via lobby /jogar), reusa a mensagem do lobby."""
     if query is None and not update.message:
         return
     _limpar()
@@ -262,7 +247,6 @@ async def callback_velha(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = query.from_user.id
     nome = _safe(query.from_user.first_name)
 
-    # ===== ESCOLHA DO MODO (tudo no botão) =====
     if act == 'mode_vs' or act in ('mode_facil', 'mode_normal', 'mode_impossivel'):
         if g['status'] != 'menu':
             await query.answer("Modo já escolhido.")
@@ -282,7 +266,6 @@ async def callback_velha(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.answer(f"Modo solo ({DIFFS[g['diff']]}). Você começa!")
         return
 
-    # ===== ENTRAR (2P) =====
     if act == 'join':
         if g['status'] == 'menu':
             await query.answer("Escolha o modo primeiro!", show_alert=True)
@@ -300,7 +283,6 @@ async def callback_velha(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.answer(f"Você entrou como ⭕! {g['x_nome']} começa.")
         return
 
-    # ===== PLACAR (inline, com voltar) =====
     if act == 'placar':
         await query.edit_message_text(
             _texto_placar(),
@@ -334,7 +316,6 @@ async def callback_velha(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.answer()
         return
 
-    # ===== DESISTIR (versus em andamento: quem toca perde por W.O.) =====
     if act == 'resign':
         if g['status'] != 'playing' or g.get('bot'):
             await query.answer("Nada a desistir aqui.")
@@ -356,21 +337,6 @@ async def callback_velha(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.answer("Você desistiu. 🏳️")
         return
 
-    # ===== SOLO a partir do lobby =====
-    if act in ('solo_facil', 'solo_impossivel'):
-        if g['status'] != 'lobby':
-            await query.answer("Esse jogo já começou.")
-            return
-        if uid != g['x_id']:
-            await query.answer("Só quem criou escolhe o modo.")
-            return
-        g['diff'] = 'facil' if act == 'solo_facil' else 'impossivel'
-        _iniciar_solo(g)
-        await query.edit_message_text(_texto(g), reply_markup=_teclado(g, tok), parse_mode='Markdown')
-        await query.answer(f"Modo solo ({DIFFS[g['diff']]}). Você começa!")
-        return
-
-    # ===== CANCELAR / ENCERRAR =====
     if act == 'cancel':
         solo = g.get('bot', False)
         if g['status'] not in ('lobby', 'menu') and not (solo and g['status'] == 'playing'):
@@ -387,7 +353,6 @@ async def callback_velha(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.answer("Jogo encerrado.")
         return
 
-    # ===== VOLTAR AO LOBBY (só quem chamou) =====
     if act == 'lobby':
         if uid != g['x_id']:
             await query.answer("Só quem chamou pode voltar ao lobby.")
@@ -398,7 +363,6 @@ async def callback_velha(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.answer()
         return
 
-    # ===== REVANCHE (troca X/O, mantém modo e dificuldade) =====
     if act == 'rematch':
         if g['status'] != 'over':
             await query.answer("Termine o jogo atual primeiro.")
@@ -409,7 +373,6 @@ async def callback_velha(update: Update, context: ContextTypes.DEFAULT_TYPE):
         g['x_id'], g['o_id'] = g['o_id'], g['x_id']
         g['x_nome'], g['o_nome'] = g['o_nome'], g['x_nome']
         if g.get('bot'):
-            # Humano sempre de ❌ no solo (bot de ⭕)
             if g['x_id'] == BOT_ID:
                 g['x_id'], g['o_id'] = g['o_id'], g['x_id']
                 g['x_nome'], g['o_nome'] = g['o_nome'], g['x_nome']
@@ -422,7 +385,6 @@ async def callback_velha(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.answer("Revanche!")
         return
 
-    # ===== JOGADA (c0..c8) =====
     if act.startswith('c'):
         try:
             pos = int(act[1:])
@@ -439,10 +401,10 @@ async def callback_velha(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.answer("Espere um oponente entrar primeiro!", show_alert=True)
             return
         if g['status'] == 'over':
-            await query.answer("Jogo encerrado. Peça revanche! 🔄")
+            await query.answer("Jogo encerrado. Peça a revanche! 🔄")
             return
         if uid not in (g['x_id'], g['o_id']):
-            await query.answer("Você não está nesse jogo! Use /jogar p/ criar o seu.")
+            await query.answer("Você não está nesse jogo! Use /jogar para criar o seu.")
             return
         vez_id = g['x_id'] if g['turn'] == 'X' else g['o_id']
         if uid != vez_id:
@@ -454,7 +416,6 @@ async def callback_velha(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         g['board'][pos] = g['turn']
         _apos_jogada(g)
-        # Resposta do bot no modo solo
         if g['status'] == 'playing' and g.get('bot') and g['turn'] == 'O':
             g['board'][_bot_move(g)] = 'O'
             _apos_jogada(g)

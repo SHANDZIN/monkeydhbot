@@ -3,6 +3,4 @@ yt-dlp[default]>=2024.8.0
 httpx
 python-dotenv
 pillow
-# psutil é opcional — NÃO funciona no Termux/Android ("platform android is not supported").
-# No PC/VPS instale com: pip install psutil
-# psutil
+beautifulsoup4

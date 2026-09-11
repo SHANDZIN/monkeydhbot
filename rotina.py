@@ -1,0 +1,400 @@
+import re
+import time
+import asyncio
+import sqlite3
+import os
+from telegram import Update
+from telegram.ext import ContextTypes
+from utils import moedas_texto, clima_chats, clima_texto
+
+BASE_ROT = os.path.dirname(os.path.abspath(__file__))
+DB_ROT = os.path.join(BASE_ROT, "rotina.db")
+
+def _db():
+    conn = sqlite3.connect(DB_ROT, timeout=15)
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS msgs "
+        "(chat_id INTEGER, user_id INTEGER, nome TEXT, dia TEXT, qtd INTEGER DEFAULT 0, "
+        "PRIMARY KEY (chat_id, user_id, dia))")
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS chats "
+        "(chat_id INTEGER PRIMARY KEY, tipo TEXT, titulo TEXT)")
+    return conn
+
+
+def _safe(nome):
+    return re.sub(r'[*_`\[\]]', '', nome or 'alguém')[:30]
+
+
+async def contar_msg(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    try:
+        msg = update.message
+        if not msg or not msg.from_user or msg.from_user.is_bot:
+            return
+        chat = update.effective_chat
+        if chat is None:
+            return
+        dia = time.strftime('%Y-%m-%d', time.gmtime(time.time() - 3 * 3600))
+        conn = _db()
+        try:
+            conn.execute(
+                "INSERT INTO chats (chat_id, tipo, titulo) VALUES (?,?,?) "
+                "ON CONFLICT(chat_id) DO UPDATE SET tipo=excluded.tipo, titulo=excluded.titulo",
+                (chat.id, chat.type, (chat.title or 'pv')[:60]))
+            conn.execute(
+                "INSERT INTO msgs (chat_id, user_id, nome, dia, qtd) VALUES (?,?,?,?,1) "
+                "ON CONFLICT(chat_id, user_id, dia) DO UPDATE SET "
+                "qtd=qtd+1, nome=excluded.nome",
+                (chat.id, msg.from_user.id, _safe(msg.from_user.first_name), dia))
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception:
+        pass
+
+
+def _top(chat_id, dias, limite=5):
+    conn = _db()
+    try:
+        desde = time.strftime('%Y-%m-%d', time.gmtime(time.time() - 3 * 3600 - dias * 86400))
+        return conn.execute(
+            "SELECT nome, SUM(qtd) FROM msgs WHERE chat_id=? AND dia>=? "
+            "GROUP BY user_id ORDER BY SUM(qtd) DESC LIMIT ?",
+            (chat_id, desde, limite)).fetchall()
+    finally:
+        conn.close()
+
+
+def _chats_grupo():
+    conn = _db()
+    try:
+        return [r[0] for r in conn.execute(
+            "SELECT chat_id FROM chats WHERE tipo IN ('group','supergroup')").fetchall()]
+    finally:
+        conn.close()
+
+
+def _fmt_top(titulo, rows):
+    if not rows:
+        return None
+    linhas = [titulo, ""]
+    for i, (nome, qtd) in enumerate(rows, 1):
+        medal = {1: '🥇', 2: '🥈', 3: '🥉'}.get(i, f"{i}.")
+        linhas.append(f"{medal} {nome} — {qtd} msgs")
+    return "\n".join(linhas)
+
+
+def _vacuum(path):
+    """VACUUM compacta o sqlite (reaproveita espaço de linhas apagadas)."""
+    try:
+        if os.path.exists(path):
+            conn = sqlite3.connect(path, timeout=15)
+            try:
+                conn.execute("VACUUM")
+                conn.commit()
+            finally:
+                conn.close()
+            return os.path.getsize(path)
+    except Exception as e:
+        print(f"limpeza: VACUUM falhou em {path}: {str(e)[:100]}")
+    return -1
+
+
+def _db_files():
+    base_media = os.path.join(BASE_ROT, "media")
+    base_games = os.path.join(BASE_ROT, "games")
+    return [
+        os.path.join(base_media, "media_cache.db"),
+        os.path.join(base_media, "kang.db"),
+        os.path.join(BASE_ROT, "clima.db"),
+        os.path.join(BASE_ROT, "rotina.db"),
+        os.path.join(base_games, "velha.db"),
+        os.path.join(base_games, "damas.db"),
+        os.path.join(base_games, "forca.db"),
+        os.path.join(base_games, "memoria.db"),
+        os.path.join(base_games, "minas.db"),
+    ]
+
+
+_DESTINOS_DB = {
+    "velha.db": "games", "damas.db": "games", "forca.db": "games",
+    "memoria.db": "games", "minas.db": "games",
+    "kang.db": "media", "media_cache.db": "media",
+    "clima.db": ".", "rotina.db": ".",
+}
+
+
+async def cmd_restaurar(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    try:
+        owner = int(os.getenv("OWNER_ID") or 0)
+    except (ValueError, TypeError):
+        owner = 0
+    if not owner or update.effective_user.id != owner:
+        await update.message.reply_text("🔒 Somente o dono.")
+        return
+    msg = update.message
+    doc = (msg.reply_to_message and msg.reply_to_message.document) or None
+    if not doc or not (doc.file_name or "").endswith(".db"):
+        await msg.reply_text("💡 Responda a um arquivo `.db` do backup com /restaurar.")
+        return
+    pasta = _DESTINOS_DB.get(doc.file_name or "")
+    if pasta is None:
+        await msg.reply_text(f"❌ Não conheço `{doc.file_name}`.")
+        return
+    try:
+        tg = await context.bot.get_file(doc.file_id)
+        dest = os.path.join(BASE_ROT, pasta, doc.file_name) if pasta != "." else os.path.join(BASE_ROT, doc.file_name)
+        await tg.download_to_drive(dest)
+        await msg.reply_text(f"✅ `{doc.file_name}` restaurado. Reinicie com /reiniciar.")
+    except Exception as e:
+        await msg.reply_text(f"❌ Falha ao restaurar: {str(e)[:150]}")
+
+
+async def limpeza_diaria():
+    """Expira cache velho + VACUUM em todos os .db (roda 1x/dia)."""
+    def _work():
+        res = {}
+        try:
+            from media.fastpath import DB_PATH, CACHE_TTL
+            if os.path.exists(DB_PATH):
+                conn = sqlite3.connect(DB_PATH, timeout=15)
+                try:
+                    cur = conn.execute(
+                        "DELETE FROM cache WHERE ts < ?",
+                        (time.time() - CACHE_TTL,))
+                    res["cache_rows"] = cur.rowcount
+                    conn.commit()
+                finally:
+                    conn.close()
+        except Exception as e:
+            print(f"limpeza: expiração do cache falhou: {str(e)[:100]}")
+        for p in _db_files():
+            sz = _vacuum(p)
+            if sz >= 0:
+                res[os.path.basename(p)] = sz
+        return res
+    res = await asyncio.to_thread(_work)
+    print(f"🧹 limpeza diária: {res}")
+    return res
+
+
+async def _exec_backup(bot, dest):
+    files = [(p, os.path.basename(p)) for p in _db_files() if os.path.exists(p)]
+    for path, name in files:
+        try:
+            with open(path, "rb") as f:
+                await bot.send_document(
+                    chat_id=dest, document=f, filename=name,
+                    caption=f"🗄️ backup {name} ({time.strftime('%Y-%m-%d')})")
+        except Exception as e:
+            print(f"backup: {name} falhou: {str(e)[:120]}")
+    return len(files)
+
+
+async def cmd_backup(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Manda os .db do bot como documentos (backup anti-desastre do Termux).
+
+    Só no privado — ou p/ OWNER_ID no .env. Fora disso, recusa (vazaria dados).
+    """
+    msg = update.message
+    chat = update.effective_chat
+    uid = update.effective_user.id
+    try:
+        owner = int(os.getenv("OWNER_ID") or 0)
+    except (ValueError, TypeError):
+        owner = 0
+    if not owner or uid != owner:
+        await msg.reply_text("🔒 `/backup` somente para o dono (OWNER_ID no .env).")
+        return
+    dest = owner
+    files = [(p, os.path.basename(p)) for p in _db_files() if os.path.exists(p)]
+    if not files:
+        await msg.reply_text("❌ Nenhum .db encontrado.")
+        return
+    await msg.reply_text(f"📦 Enviando {len(files)} arquivo(s)...")
+    await _exec_backup(context.bot, dest)
+    if dest != chat.id:
+        await msg.reply_text("✅ Backup enviado no seu privado.")
+
+
+async def cmd_restart(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Reinicia o bot (dono). Uso: git pull no Termux + /restart no Telegram."""
+    try:
+        owner = int(os.getenv("OWNER_ID") or 0)
+    except (ValueError, TypeError):
+        owner = 0
+    if not owner or update.effective_user.id != owner:
+        await update.message.reply_text("🔒 Somente o dono.")
+        return
+    m = await update.message.reply_text("🔄 Reiniciando...")
+    await asyncio.sleep(1)
+    import sys
+    import json
+    try:
+        with open(os.path.join(BASE_ROT, ".restart.json"), "w") as f:
+            json.dump({"chat": m.chat_id, "msg": m.message_id,
+                       "text": "✅ Reiniciado com sucesso."}, f)
+    except Exception:
+        pass
+    os.execv(sys.executable, [sys.executable, os.path.join(BASE_ROT, "main.py")])
+
+
+def _resumir_pull(log):
+    """Resume o git pull: `abc1234 → def5678 (2 arquivos, +24 −10)`."""
+    intervalo, arquivos, ins, dele = "", "", "", ""
+    m = re.search(r"([0-9a-f]{7})[0-9a-f]*\.\.([0-9a-f]{7})", log)
+    if m:
+        intervalo = f"{m.group(1)} → {m.group(2)}"
+    m = re.search(r"(\d+) files? changed(?:, (\d+) insertions?\(\+\))?"
+                  r"(?:, (\d+) deletions?\(-\))?", log)
+    if m:
+        arquivos = f"{m.group(1)} arquivo(s)"
+        extras = []
+        if m.group(2):
+            extras.append(f"+{m.group(2)}")
+        if m.group(3):
+            extras.append(f"−{m.group(3)}")
+        if extras:
+            arquivos += f" ({' '.join(extras)})"
+    partes = [p for p in (intervalo, arquivos) if p]
+    return " • ".join(partes) if partes else "código novo baixado"
+
+
+async def cmd_atualizar(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """git pull + restart (dono). Repo precisa estar acessível sem senha:
+    público, ou SSH configurado, ou credencial salva no Termux."""
+    try:
+        owner = int(os.getenv("OWNER_ID") or 0)
+    except (ValueError, TypeError):
+        owner = 0
+    if not owner or update.effective_user.id != owner:
+        await update.message.reply_text("🔒 Somente o dono.")
+        return
+    status = await update.message.reply_text("⬇️ Baixando atualização...")
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "git", "pull", "--ff-only",
+            cwd=BASE_ROT,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT)
+        try:
+            out, _ = await asyncio.wait_for(proc.communicate(), timeout=120)
+        except asyncio.TimeoutError:
+            proc.kill()
+            await status.edit_text("❌ `git pull` travou (120s).")
+            return
+        log = out.decode("utf-8", "replace").strip()[-1200:] or "(sem saída)"
+        if proc.returncode != 0:
+            await status.edit_text(f"❌ git pull falhou:\n{log}",
+                                   disable_web_page_preview=True)
+            return
+        if "already up to date" in log.lower():
+            await status.edit_text("✅ Já está na última versão.",
+                                   disable_web_page_preview=True)
+            return
+        resumo = _resumir_pull(log)
+        await status.edit_text(f"✅ Atualizado: {resumo}\n\n🔄 Reiniciando...",
+                               disable_web_page_preview=True)
+        await asyncio.sleep(1)
+        import sys
+        import json
+        try:
+            with open(os.path.join(BASE_ROT, ".restart.json"), "w") as f:
+                json.dump({"chat": status.chat_id, "msg": status.message_id,
+                           "text": "✅ Atualizado e reiniciado com sucesso."}, f)
+        except Exception:
+            pass
+        os.execv(sys.executable, [sys.executable, os.path.join(BASE_ROT, "main.py")])
+    except FileNotFoundError:
+        await status.edit_text("❌ git não instalado (`pkg install -y git`).")
+    except Exception as e:
+        await status.edit_text(f"❌ Erro: {str(e)[:200]}")
+
+
+async def rotina_loop(app):
+    enviados = set()
+    while True:
+        try:
+            agora = time.time() - 3 * 3600
+            hm = time.strftime('%H:%M', time.gmtime(agora))
+            dia = time.strftime('%Y-%m-%d', time.gmtime(agora))
+            wd = time.gmtime(agora).tm_wday
+            dm = time.gmtime(agora).tm_mday
+            bot = app.bot
+
+            async def postar(texto):
+                for cid in _chats_grupo():
+                    try:
+                        await bot.send_message(chat_id=cid, text=texto, parse_mode='Markdown')
+                    except Exception:
+                        try:
+                            await bot.send_message(chat_id=cid, text=texto)
+                        except Exception:
+                            pass
+
+            if hm in ('12:00', '20:00') and ('dia', dia, hm) not in enviados:
+                enviados.add(('dia', dia, hm))
+                for cid in _chats_grupo():
+                    t = _fmt_top("📊 **Ranking do dia**", _top(cid, 0))
+                    if t:
+                        try:
+                            await bot.send_message(chat_id=cid, text=t, parse_mode='Markdown')
+                        except Exception:
+                            pass
+
+            if hm in ('03:00', '08:00', '14:00', '19:00') and ('dolar', dia, hm) not in enviados:
+                enviados.add(('dolar', dia, hm))
+                t = await moedas_texto()
+                if t:
+                    await postar(t)
+
+            if hm in ('07:30', '13:30', '19:30') and ('clima', dia, hm) not in enviados:
+                enviados.add(('clima', dia, hm))
+                for cid, cidade in clima_chats():
+                    try:
+                        t = await clima_texto(cidade)
+                        if t:
+                            await bot.send_message(chat_id=cid, text=t, parse_mode='Markdown')
+                    except Exception:
+                        pass
+
+            if wd == 6 and hm == '22:00' and ('bak', dia) not in enviados:
+                enviados.add(('bak', dia))
+                try:
+                    owner = int(os.getenv("OWNER_ID") or 0)
+                except (ValueError, TypeError):
+                    owner = 0
+                if owner and await _exec_backup(bot, owner):
+                    try:
+                        await bot.send_message(chat_id=owner, text="💾 Backup automático semanal.")
+                    except Exception:
+                        pass
+
+            if wd == 0 and hm == '20:05' and ('sem', dia) not in enviados:
+                enviados.add(('sem', dia))
+                for cid in _chats_grupo():
+                    t = _fmt_top("📊 **Ranking da semana** (últimos 7 dias)", _top(cid, 7))
+                    if t:
+                        try:
+                            await bot.send_message(chat_id=cid, text=t + "\n\n🏁 O ranking diário continua normalmente todos os dias.", parse_mode='Markdown')
+                        except Exception:
+                            pass
+
+            if dm == 1 and hm == '20:10' and ('mes', dia) not in enviados:
+                enviados.add(('mes', dia))
+                for cid in _chats_grupo():
+                    t = _fmt_top("📊 **Ranking do mês** (últimos 30 dias)", _top(cid, 30))
+                    tot = _top(cid, 3650, 1)
+                    if t:
+                        if tot:
+                            t += f"\n\n👑 Líder geral: **{tot[0][0]}** ({tot[0][1]} msgs)"
+                        try:
+                            await bot.send_message(chat_id=cid, text=t, parse_mode='Markdown')
+                        except Exception:
+                            pass
+
+            if len(enviados) > 50:
+                enviados.clear()
+        except Exception as e:
+            print(f"Erro rotina: {e}")
+        await asyncio.sleep(30)

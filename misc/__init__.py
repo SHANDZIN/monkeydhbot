@@ -1,0 +1,1 @@
+"""Utilidades diversas do bot."""

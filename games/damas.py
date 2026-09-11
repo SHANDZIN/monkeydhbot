@@ -1,21 +1,14 @@
-"""Damas brasileiras 100% inline (versus 2P ou solo vs bot).
-
-/jogar abre o menu: Versus, Solo (Fácil/Normal/Impossível) e Cancelar.
-Regras: captura obrigatória, pedra captura p/ frente e p/ trás,
-promove a dama voadora no fim, vence quem captura tudo ou trava o rival.
-Toque na peça (amarelo) -> destinos verdes -> toque p/ mover.
-"""
+"""Damas brasileiras inline: versus, solo e placar."""
 import re
 import os
 import time
 import uuid
 import random
+import asyncio
 import sqlite3
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
 
-# Peças: 'w' = azul (criador/humano, anda p/ cima), 'b' = vermelho.
-# Tabuleiro P&B clássico; cor só nas peças (🔵/🔴 pedra, 🔷/♦️ dama).
 PECAS = {'w': '🔵', 'b': '🔴', 'W': '🔷', 'B': '♦️'}
 CLARA, ESCURA = '⬜', '⬛'
 DESTINO, SELEC = '🟢', '🟡'
@@ -23,7 +16,7 @@ DIAG = ((-1, -1), (-1, 1), (1, -1), (1, 1))
 
 TTL_SEGUNDOS = 2 * 3600
 MAX_JOGOS = 200
-SEM_CAPTURA_MAX = 80  # meias-jogadas sem captura/promoção = empate
+SEM_CAPTURA_MAX = 80
 
 BASE_DAMAS = os.path.dirname(os.path.abspath(__file__))
 DB_DAMAS = os.path.join(BASE_DAMAS, "damas.db")
@@ -32,7 +25,7 @@ jogos_damas = {}
 
 
 def _db():
-    conn = sqlite3.connect(DB_DAMAS)
+    conn = sqlite3.connect(DB_DAMAS, timeout=15)
     conn.execute(
         "CREATE TABLE IF NOT EXISTS placar "
         "(user_id INTEGER PRIMARY KEY, nome TEXT, v INTEGER DEFAULT 0, "
@@ -56,7 +49,6 @@ def _reg(uid, nome, col):
 
 
 def _ids(g, lado):
-    """((id,nome) vencedor, (id,nome) perdedor) p/ quem jogou `lado`."""
     if lado == 'w':
         return (g['w_id'], g['w_nome']), (g['b_id'], g['b_nome'])
     return (g['b_id'], g['b_nome']), (g['w_id'], g['w_nome'])
@@ -124,7 +116,6 @@ def _dono(p):
 
 
 def _gen_passos(board, lado, travada=None):
-    """Passos legais: (de, para, capturada|None). Captura é obrigatória."""
     capts, calmas = [], []
     pecas = [travada] if travada is not None else [
         i for i, p in enumerate(board) if _dono(p) == lado]
@@ -155,7 +146,7 @@ def _gen_passos(board, lado, travada=None):
                 t = _pos(r + dr, c + dc)
                 if t != -1 and board[t] == ' ' and travada is None:
                     calmas.append((fr, t, None))
-            for dr, dc in DIAG:  # pedra captura p/ frente e p/ trás
+            for dr, dc in DIAG:
                 m, t = _pos(r + dr, c + dc), _pos(r + 2 * dr, c + 2 * dc)
                 if t != -1 and board[m] != ' ' and _dono(board[m]) not in (None, lado) \
                         and board[t] == ' ':
@@ -190,8 +181,6 @@ def _outro(lado):
     return 'b' if lado == 'w' else 'w'
 
 
-# ================= BOT (minimax) =================
-
 _PESO = {'w': 100, 'b': 100, 'W': 275, 'B': 275}
 
 
@@ -212,10 +201,10 @@ def _avalia(board, eu):
 
 
 def _proximo(board, lado, to, capturou, promoveu):
-    if promoveu:  # promoção encerra o lance
+    if promoveu:
         return _outro(lado), None
     if capturou and _gen_passos(board, lado, travada=to):
-        return lado, to  # segue capturando com a mesma peça
+        return lado, to
     return _outro(lado), None
 
 
@@ -281,10 +270,7 @@ def _jogada_bot(g):
     return random.choice(opts)
 
 
-# ================= ESTADO / REGRAS =================
-
 def _fim_de_turno(g, lado_que_jogou):
-    """Após o turno passar: vitória de quem jogou? Retorna texto ou None."""
     adv = _outro(lado_que_jogou)
     if _conta(g['board'], adv) == 0:
         return True
@@ -386,7 +372,6 @@ def _iniciar_solo(g):
 
 
 def _fazer_passo(g, passo):
-    """Executa o passo; retorna True se o turno passou (ou o jogo acabou)."""
     lado = g['turn']
     prom = _aplica(g['board'], passo, lado)
     capturou = passo[2] is not None
@@ -419,10 +404,7 @@ def _fazer_passo(g, passo):
     return True
 
 
-# ================= COMANDOS =================
-
 async def cmd_damas(update: Update, context: ContextTypes.DEFAULT_TYPE, query=None):
-    """Com query (via lobby /jogar), reusa a mensagem do lobby."""
     if query is None and not update.message:
         return
     _limpar()
@@ -466,7 +448,6 @@ async def callback_damas(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.answer()
         return
 
-    # ===== MODO =====
     if act == 'mode_vs' or act in ('mode_facil', 'mode_normal', 'mode_impossivel'):
         if g['status'] != 'menu':
             await query.answer("Modo já escolhido.")
@@ -486,7 +467,6 @@ async def callback_damas(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.answer(f"Modo solo ({DIFFS[g['diff']]}). Você começa!")
         return
 
-    # ===== ENTRAR =====
     if act == 'join':
         if g['status'] == 'menu':
             await query.answer("Escolha o modo primeiro!", show_alert=True)
@@ -504,7 +484,6 @@ async def callback_damas(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.answer(f"Você entrou como 🔴! {g['w_nome']} começa.")
         return
 
-    # ===== CANCELAR / ENCERRAR =====
     if act == 'cancel':
         solo = g.get('bot', False)
         if g['status'] not in ('lobby', 'menu') and not (solo and g['status'] == 'playing'):
@@ -521,7 +500,6 @@ async def callback_damas(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.answer("Jogo encerrado.")
         return
 
-    # ===== PLACAR (inline, com voltar) =====
     if act == 'placar':
         await query.edit_message_text(
             _texto_placar(),
@@ -555,7 +533,6 @@ async def callback_damas(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.answer()
         return
 
-    # ===== DESISTIR (versus: W.O.) =====
     if act == 'resign':
         if g['status'] != 'playing' or g.get('bot'):
             await query.answer("Nada a desistir aqui.")
@@ -575,7 +552,6 @@ async def callback_damas(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.answer("Você desistiu. 🏳️")
         return
 
-    # ===== VOLTAR AO LOBBY (só quem chamou) =====
     if act == 'lobby':
         if uid != g['w_id']:
             await query.answer("Só quem chamou pode voltar ao lobby.")
@@ -586,7 +562,6 @@ async def callback_damas(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.answer()
         return
 
-    # ===== REVANCHE (troca as cores) =====
     if act == 'rematch':
         if g['status'] != 'over':
             await query.answer("Termine o jogo atual primeiro.")
@@ -611,7 +586,6 @@ async def callback_damas(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.answer("Revanche! Cores trocadas.")
         return
 
-    # ===== TOQUE NO TABULEIRO =====
     if act.startswith('s'):
         try:
             pos = int(act[1:])
@@ -622,11 +596,11 @@ async def callback_damas(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.answer("Escolha o modo primeiro!", show_alert=True)
             return
         if g['status'] != 'playing':
-            await query.answer("Jogo encerrado. Peça revanche! 🔄")
+            await query.answer("Jogo encerrado. Peça a revanche! 🔄")
             return
         meu_lado = 'w' if uid == g['w_id'] else ('b' if uid == g['b_id'] else None)
         if meu_lado is None:
-            await query.answer("Você não está nesse jogo! Use /jogar p/ criar o seu.")
+            await query.answer("Você não está nesse jogo! Use /jogar para criar o seu.")
             return
         if meu_lado != g['turn']:
             await query.answer("Aguarde sua vez! 👀")
@@ -642,23 +616,20 @@ async def callback_damas(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.answer("⛓️ Continue a captura com a mesma peça!")
             return
 
-        # Toque num destino da peça selecionada -> move
         if g.get('sel') is not None:
             for to, cap in por_origem.get(g['sel'], []):
                 if to == pos:
                     _fazer_passo(g, (g['sel'], to, cap))
                     g['sel'] = g.get('travada')
-                    # Vez do bot no solo (repete enquanto ele segue capturando)
                     while g['status'] == 'playing' and g.get('bot') and g['turn'] == 'b':
                         if not _gen_passos(g['board'], 'b', g.get('travada')):
                             break
-                        _fazer_passo(g, _jogada_bot(g))
+                        _fazer_passo(g, await asyncio.to_thread(_jogada_bot, g))
                         g['sel'] = None
                     await query.edit_message_text(
                         _texto(g), reply_markup=_teclado(g, tok), parse_mode='Markdown')
                     await query.answer()
                     return
-        # Toque na própria peça -> seleciona (ou desseleciona)
         if pos == g.get('sel'):
             g['sel'] = trav
             await query.edit_message_text(
@@ -674,7 +645,7 @@ async def callback_damas(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if 0 <= pos < 64 and _dono(g['board'][pos]) == meu_lado:
             await query.answer("Essa peça não tem lance — veja a captura obrigatória! ⚠️")
         else:
-            await query.answer("Toque numa peça sua! 🔵🔴")
+            await query.answer("Toque em uma peça sua! 🔵🔴")
         return
 
     await query.answer()

@@ -3,109 +3,86 @@ import gc
 import asyncio
 import warnings
 import time
-try:
-    import psutil
-    HAS_PSUTIL = True
-except ImportError:
-    psutil = None
-    HAS_PSUTIL = False
-    print("⚠️ psutil não instalado (normal no Termux/Android) — /status vai mostrar só a fila.")
 
 from telegram import Update
 from telegram.ext import (
     ApplicationBuilder,
     CommandHandler,
     CallbackQueryHandler,
-    ContextTypes
+    MessageHandler,
+    ContextTypes,
+    filters
 )
 
 from dotenv import load_dotenv
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-load_dotenv(os.path.join(BASE_DIR, ".env"))
-# Forca (só via lobby /jogar)
-from forca import callback_forca
-# Figurinhas
-from kang import cmd_kang
-# Velha (tudo inline: versus, solo, placar)
-from velha import callback_velha
-# Damas brasileiras (tudo inline: versus, solo)
-from damas import callback_damas
-# Lobby único de games
+load_dotenv(os.path.join(BASE_DIR, ".env"), override=True)
+from games.forca import callback_forca
+from media.kang import cmd_kang
+from games.velha import callback_velha
+from games.damas import callback_damas
+from games.memoria import callback_memoria
+from games.minas import callback_minas
 from lobby import cmd_jogar, callback_lobby
-# YouTube
-from youtube import cmd_yt, cmd_fila, youtube_button_handler, download_worker, download_queue, user_flood_map, cookies_status, COOKIES_FILE, YOUTUBE_API_KEY
+from media.youtube import cmd_yt, youtube_button_handler, YOUTUBE_API_KEY, api_selftest
+from media.downloader import download_worker, user_flood_map, cookies_status, find_cookies, N_DL_WORKERS, MAX_WORKERS, IS_TERMUX, cookies_doc_handler
+from media.autodl import auto_dl
+from rotina import contar_msg, rotina_loop, cmd_backup, limpeza_diaria, cmd_restart, cmd_atualizar, cmd_restaurar
+from utils import cmd_dolar, cmd_clima, cmd_speed, cmd_specs
+from misc.gsmarena import cmd_gsm, gsm_callback
+from misc.help import cmd_help, help_callback
 
 warnings.filterwarnings("ignore", message="Tasks created via `Application.create_task`")
 
 BOT_TOKEN = (os.getenv("BOT_TOKEN") or "").strip().strip("'\"")
-_admin_raw = (os.getenv("ADMIN_ID") or "0").strip().strip("'\"")
-try:
-    ADMIN_ID = int(_admin_raw) if _admin_raw else 0
-except ValueError:
-    print(f"⚠️ ADMIN_ID inválido no .env: '{_admin_raw}'. Usando 0 (comando /status desativado).")
-    ADMIN_ID = 0
-
-# ================= MANUTENÇÃO =================
 
 async def system_maintenance():
-    """Limpeza automática de RAM e cache de usuários."""
+    last_clean = ""
     while True:
         await asyncio.sleep(600)
         gc.collect()
         now = time.time()
-        # Limpa o flood map importado do youtube.py
         expired = [uid for uid, data in user_flood_map.items() if now - data['last_seen'] > 300]
         for uid in expired: del user_flood_map[uid]
+        dia = time.strftime('%Y-%m-%d', time.gmtime(now - 3 * 3600))
+        if dia != last_clean:
+            last_clean = dia
+            try:
+                await limpeza_diaria()
+            except Exception as e:
+                print(f"limpeza: {e}")
 
-# ================= COMANDOS GERAIS =================
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "🐒 **MonkeyDhBot de volta!**\n\n"
-        "Comandos:\n"
-        "🎮 /jogar - lobby: forca, velha ou damas 🎲\n"
-        "⏳ /fila - downloads na espera\n"
-        "🦹 /kang - roube figurinhas (responda uma mídia)\n"
-        "🎵 /yt nome ou link - buscar e baixar áudio/vídeo",
-        parse_mode='Markdown'
+        "🐒 **MonkeyDhBot**\n\n"
+        "Baixo vídeos e músicas, copio figurinhas para o seu pacote, "
+        "mostro fichas de celular e organizo jogos no grupo\\.\n\n"
+        "📖 Envie /help para ver todos os comandos\\.",
+        parse_mode='MarkdownV2'
     )
 
-async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id != ADMIN_ID: return
-    try:
-        if not HAS_PSUTIL:
-            await update.message.reply_text(
-                f"📊 **Estatísticas do MonkeyDhBot**\n\n"
-                f"⏳ Fila de Downloads: `{download_queue.qsize()}`\n"
-                f"_psutil indisponível no Termux/Android_",
-                parse_mode='Markdown'
-            )
-            return
-        p = psutil.Process(os.getpid())
-        p.cpu_percent(interval=None)
-        await asyncio.sleep(0.1)
-        cpu = p.cpu_percent(interval=None)
-        ram = p.memory_info().rss / (1024 * 1024)
-        await update.message.reply_text(
-            f"📊 **Estatísticas do MonkeyDhBot**\n\n"
-            f"🖥 Uso da CPU: `{cpu:.1f}%` \n"
-            f"💾 Uso de RAM: `{ram:.1f}MB` \n"
-            f"⏳ Fila de Downloads: `{download_queue.qsize()}`",
-            parse_mode='Markdown'
-        )
-    except Exception as e:
-        print(f"Erro no status: {e}")
-
-# ================= RUN =================
-
 async def on_startup(app):
-    # Inicia os workers importados
-    app.create_task(download_worker())
+    for _ in range(N_DL_WORKERS):
+        app.create_task(download_worker())
     app.create_task(system_maintenance())
+    app.create_task(rotina_loop(app))
+    try:
+        rp = os.path.join(BASE_DIR, ".restart.json")
+        if os.path.exists(rp):
+            import json
+            with open(rp) as f:
+                d = json.load(f)
+            os.remove(rp)
+            await app.bot.edit_message_text(
+                d.get("text", "✅ Reiniciado com sucesso."),
+                chat_id=d["chat"], message_id=d["msg"])
+    except Exception as e:
+        print(f"aviso restart: {e}")
+    if YOUTUBE_API_KEY:
+        await api_selftest()
 
 async def on_error(update, context):
-    """Engole corridas benignas (msg apagada no meio do edit, callback velho)
-    em vez de despejar traceback no log do Termux."""
     err = str(context.error)
     benign = (
         "Message to edit not found" in err
@@ -123,7 +100,9 @@ def main():
         print("❌ BOT_TOKEN não encontrado no .env! Preencha com o token do @BotFather.")
         return
 
-    print(f"🍪 cookies: {cookies_status()} [{COOKIES_FILE}]")
+    print(f"🍪 cookies: {cookies_status()} [{find_cookies()}]")
+    print(f"⚙️ workers: {N_DL_WORKERS} downloads simultâneos, {MAX_WORKERS} threads")
+    print(f"📱 perfil: {'Termux (leve)' if IS_TERMUX else 'PC (potente)'}")
     if YOUTUBE_API_KEY:
         print(f"🔑 YouTube API: configurada ({len(YOUTUBE_API_KEY)} chars) — busca reserva ativa")
     else:
@@ -137,8 +116,6 @@ def main():
         .post_init(on_startup)
     )
 
-    # Modo Bot API local é OPCIONAL (só se você rodar telegram-bot-api em localhost:8081).
-    # No Termux / PC normal / hospedagem grátis, deixe USE_LOCAL_API=false (padrão).
     use_local = os.getenv("USE_LOCAL_API", "false").lower() == "true"
     if use_local:
         local_url = os.getenv("LOCAL_API_URL", "http://localhost:8081")
@@ -152,30 +129,38 @@ def main():
 
     app = builder.build()
 
-    # Handlers da Forca (jogo só abre pelo lobby /jogar)
-    app.add_handler(CallbackQueryHandler(callback_forca, pattern="^(letra_.*|desistir|novo_jogo|dica|lobby)$"))
-
-    # Handlers da Velha (antes do catch-all do YouTube)
+    app.add_handler(CallbackQueryHandler(callback_forca, pattern="^(letra_.*|desistir|novo_jogo|dica|lobby|f_solo|f_vs|f_placar|f_pback|f_back|f_tema_.*|f_tback)$"))
     app.add_handler(CallbackQueryHandler(callback_velha, pattern=r"^vh_"))
-
-    # Handlers das Damas (antes do catch-all do YouTube)
     app.add_handler(CallbackQueryHandler(callback_damas, pattern=r"^dm_"))
-
-    # Lobby de games (única entrada: /jogar)
+    app.add_handler(CallbackQueryHandler(callback_memoria, pattern=r"^mm_"))
+    app.add_handler(CallbackQueryHandler(callback_minas, pattern=r"^mi_"))
     app.add_handler(CommandHandler("jogar", cmd_jogar))
     app.add_handler(CallbackQueryHandler(callback_lobby, pattern=r"^lb_"))
-
-    # Handlers de Sistema e Kang
     app.add_handler(CommandHandler("kang", cmd_kang))
-    app.add_handler(CommandHandler("status", cmd_status))
-
-    # Handlers do YouTube
+    app.add_handler(CommandHandler("dolar", cmd_dolar))
+    app.add_handler(CommandHandler("clima", cmd_clima))
+    app.add_handler(CommandHandler("speed", cmd_speed))
+    app.add_handler(CommandHandler("specs", cmd_specs))
+    app.add_handler(CommandHandler("backup", cmd_backup))
+    app.add_handler(CommandHandler("restaurar", cmd_restaurar))
+    app.add_handler(CommandHandler("reiniciar", cmd_restart))
+    app.add_handler(CommandHandler("atualizar", cmd_atualizar))
+    app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CommandHandler("help", cmd_help))
+    app.add_handler(CallbackQueryHandler(help_callback, pattern=r"^help_"))
     app.add_handler(CommandHandler("yt", cmd_yt))
-    app.add_handler(CommandHandler("fila", cmd_fila))
+    app.add_handler(CallbackQueryHandler(gsm_callback, pattern=r"^gsm_"))
     app.add_handler(CallbackQueryHandler(youtube_button_handler))
+    # "!d" não é comando do Telegram (só "/"), então é atalho de texto.
+    # Antes do auto_dl (que também casaria com TEXT) para não cair nele.
+    app.add_handler(MessageHandler(filters.Regex(r"^!d(\s|$)"), cmd_gsm))
+    app.add_handler(MessageHandler(
+        filters.Document.ALL & filters.ChatType.PRIVATE, cookies_doc_handler))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, auto_dl))
+    app.add_handler(MessageHandler(filters.TEXT, contar_msg), group=1)
 
     app.add_error_handler(on_error)
-    app.run_polling()
+    app.run_polling(drop_pending_updates=True)
 
 if __name__ == "__main__":
     print(f"🐒 MONKEYDHBOT : RODANDO...")

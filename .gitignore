@@ -1,11 +1,15 @@
-# Cookies
+# Segredos e sessão
+.env
 cookies.txt
+.restart.json
+*.bak.*
 
-# Download
-/downloads
+# Banco local
+*.db
 
-# PyCache
-/__pycache__
+# Python
+__pycache__/
+*.pyc
 
-# SQLite
-kang.db
+# Downloads
+/downloads/

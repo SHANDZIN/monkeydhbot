@@ -1,0 +1,91 @@
+"""Menu /help com botões por comando (espelha a aba Comandos do README)."""
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.ext import ContextTypes
+
+TOPICS = {
+    "yt": ("Midias", (
+        "<b>/yt nome ou link</b> — busca e baixa áudio/vídeo.\n\n"
+        "Link de <b>TikTok/Insta/X/FB</b> no chat baixa sozinho, sem comando.")),
+    "kang": ("Stickers", (
+        "<b>/kang</b> respondendo foto, vídeo, gif, sticker ou arquivo de imagem.\n\n"
+        "• Pode passar emoji: <code>/kang 🔥</code>\n"
+        "• É preciso ter iniciado o bot no privado com /start (exigência do Telegram)\n"
+        "• Vídeo vira sticker animado (até 256KB)")),
+    "jogar": ("Games", (
+        "<b>/jogar</b> — lobby de jogos no grupo.\n\n"
+        "Forca (solo/versus), velha, damas, memória e minado.")),
+    "d": ("Specs", (
+        "<b>!d modelo</b> — ficha técnica do GSMArena.\n\n"
+        "Ex.: <code>!d s23 ultra</code>\n"
+        "Se houver vários resultados, escolha na lista.")),
+}
+
+ORDER = ("yt", "kang", "jogar", "d")
+
+FOOTER = "\n\n➕ <b>/dolar</b> cotações • <b>/clima cidade</b> tempo"
+
+# (chat_id, message_id) -> owner (trava os botões p/ quem pediu, igual /yt e !d)
+_owners = {}
+
+
+def _remember(chat_id, message_id, owner):
+    _owners[(chat_id, message_id)] = owner
+    if len(_owners) > 200:
+        _owners.clear()
+
+
+def _menu():
+    rows, row = [], []
+    for key in ORDER:
+        row.append(InlineKeyboardButton(TOPICS[key][0], callback_data=f"help_{key}"))
+        if len(row) == 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    rows.append([InlineKeyboardButton("❌ Fechar", callback_data="help_x")])
+    return InlineKeyboardMarkup(rows)
+
+
+def _back():
+    return InlineKeyboardMarkup(
+        [[InlineKeyboardButton("🔙 Voltar", callback_data="help_back"),
+          InlineKeyboardButton("❌ Fechar", callback_data="help_x")]])
+
+
+async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    m = await update.message.reply_text(
+        "🐒 <b>Ajuda</b> — toque em um comando para ver como usar:" + FOOTER,
+        parse_mode='HTML', reply_markup=_menu())
+    _remember(m.chat_id, m.message_id, update.effective_user.id)
+
+
+async def help_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if not query or not query.data:
+        return
+    arg = query.data.split("_", 1)[1] if "_" in query.data else ""
+    owner = _owners.get((query.message.chat_id, query.message.message_id))
+    if owner and query.from_user.id != owner:
+        try:
+            await query.answer("❌ Só quem pediu pode mexer.", show_alert=True)
+        except Exception:
+            pass
+        return
+    try:
+        if arg == "x":
+            await query.message.delete()
+        elif arg == "back":
+            await query.edit_message_text(
+                "🐒 <b>Ajuda</b> — toque em um comando para ver como usar:" + FOOTER,
+                parse_mode='HTML', reply_markup=_menu())
+        elif arg in TOPICS:
+            title, body = TOPICS[arg]
+            await query.edit_message_text(f"{title}\n\n{body}",
+                                          parse_mode='HTML', reply_markup=_back())
+    except Exception:
+        pass
+    try:
+        await query.answer()
+    except Exception:
+        pass
