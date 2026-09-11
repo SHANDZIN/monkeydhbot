@@ -18,7 +18,7 @@ from dotenv import load_dotenv
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 load_dotenv(os.path.join(BASE_DIR, ".env"), override=True)
 from games.forca import callback_forca
-from media.kang import cmd_kang
+from media.kang import cmd_kang, callback_kang
 from games.velha import callback_velha
 from games.damas import callback_damas
 from games.memoria import callback_memoria
@@ -137,6 +137,7 @@ def main():
     app.add_handler(CommandHandler("jogar", cmd_jogar))
     app.add_handler(CallbackQueryHandler(callback_lobby, pattern=r"^lb_"))
     app.add_handler(CommandHandler("kang", cmd_kang))
+    app.add_handler(CallbackQueryHandler(callback_kang, pattern=r"^kg_"))
     app.add_handler(CommandHandler("dolar", cmd_dolar))
     app.add_handler(CommandHandler("clima", cmd_clima))
     app.add_handler(CommandHandler("speed", cmd_speed))

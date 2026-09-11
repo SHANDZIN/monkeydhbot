@@ -10,7 +10,9 @@ TOPICS = {
         "<b>/kang</b> respondendo foto, vídeo, gif, sticker ou arquivo de imagem.\n\n"
         "• Pode passar emoji: <code>/kang 🔥</code>\n"
         "• É preciso ter iniciado o bot no privado com /start (exigência do Telegram)\n"
-        "• Vídeo vira sticker animado (até 256KB)")),
+        "• Vídeo vira sticker animado (até 256KB)\n"
+        "• Com 1 pack salva direto; com vários, escolha nos botões (⭐ = sempre usar este)\n"
+        "• Gerenciar/apagar packs é no @Stickers oficial")),
     "jogar": ("Games", (
         "<b>/jogar</b> — lobby de jogos no grupo.\n\n"
         "Forca (solo/versus), velha, damas, memória e minado.")),
