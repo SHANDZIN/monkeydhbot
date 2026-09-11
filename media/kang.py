@@ -155,53 +155,78 @@ def build_pack_name(user, bot, pack_type: str, index: int):
     return _fit_pack_name(prefix, uname, bot.username, idx)
 
 
-async def _resolve_pack(bot, user, me, pack_type: str):
-    """Retorna (pack_name, is_new).
+def del_pack(user_id: int, pack_type: str, pack_name: str):
+    try:
+        conn = sqlite3.connect(DB_PATH, timeout=15)
+        try:
+            conn.execute(
+                "DELETE FROM packs WHERE user_id=? AND pack_type=? AND pack_name=?",
+                (user_id, pack_type, pack_name))
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception:
+        pass
 
-    Nomes determinísticos por @username (a_<user>_by_<bot>, a_0_...,
-    vídeo com prefixo v_) + GetStickerSet para redescobrir packs reais.
-    O kang.db vira só cache — se o Termux for formatado e o .db sumir,
-    nada se perde: o pack é reencontrado pelo nome em vez de duplicar.
 
-    Packs antigos no formato a_<id>_by_<bot> são reutilizados como
-    legado (para não perder figurinhas de quem já usava), mas packs
-    novos sempre usam username, nunca id.
+def _is_not_found_error(e):
+    low = str(e).lower()
+    return ("stickerset_invalid" in low or "sticker set invalid" in low
+            or "not found" in low or "not exist" in low
+            or "nvalid" in low)
+
+
+def _is_occupied_error(e):
+    low = str(e).lower()
+    return ("occupied" in low or "taken" in low
+            or "already exist" in low or "already occupied" in low)
+
+
+def _is_full_error(e):
+    low = str(e).lower()
+    return "too_many" in low or "too many" in low or "full" in low
+
+
+def _set_matches_type(s, pack_type: str):
+    """Evita add estático em pack de vídeo e vice-versa (daria Stickerset_invalid)."""
+    try:
+        sts = getattr(s, "stickers", None) or []
+        if not sts:
+            return True
+        f = sts[0]
+        is_v = bool(getattr(f, "is_video", False))
+        is_a = bool(getattr(f, "is_animated", False))
+        if pack_type == "video":
+            return is_v
+        return (not is_v) and (not is_a)
+    except Exception:
+        return True
+
+
+def _pack_candidates(user, me, pack_type: str):
+    """Lista ordenada de nomes p/ tentar (username primeiro, legado por id só p/ reaproveitar).
+
+    Packs novos sempre usam username, nunca id. Nomes com id entram na
+    lista só para o get/add reaproveitar um pack antigo existente.
     """
     uname = _clean_username(getattr(user, "username", None))
     if not uname:
         raise ValueError("no_username")
     prefix = "v" if pack_type == "video" else "a"
-    # 1) candidatos novos por username
     cands = [_fit_pack_name(prefix, uname, me.username)]
     cands += [_fit_pack_name(prefix, uname, me.username, i) for i in range(20)]
-    # 2) cache local tem prioridade se ainda cabe (vale p/ legado também)
     row = get_active_pack(user.id, pack_type)
     if row and row[1] < 120:
         cands.insert(0, row[0])
-    # 3) legado por id (só para reaproveitar pack antigo existente)
     cands += [f"{prefix}_{user.id}_by_{me.username}"]
     cands += [f"{prefix}_{i}_{user.id}_by_{me.username}" for i in range(20)]
     seen = set()
-    for name in cands:
-        if name in seen:
-            continue
-        seen.add(name)
-        try:
-            s = await bot.get_sticker_set(name)
-            if len(s.stickers) < 120:
-                save_pack(user.id, pack_type, name, len(s.stickers))
-                return name, False
-        except Exception as e:
-            low = str(e).lower()
-            if "nvalid" in low or "not found" in low or "not exist" in low:
-                # Nome livre. Se for legado por id, prefere criar novo por
-                # username em vez de criar um pack novo com id.
-                if f"_{user.id}_by_" in name:
-                    continue
-                return name, True  # nome livre
-            # erro de rede/outro: tenta o próximo candidato
-            continue
-    return _fit_pack_name(prefix, f"{uname}{int(time.time()) % 100000}", me.username), True
+    out = []
+    for n in cands:
+        if n not in seen:
+            seen.add(n)
+            out.append(n)
+    return out
 
 async def cmd_kang(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.message
@@ -341,15 +366,15 @@ async def cmd_kang(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 format="video" if pack_type == "video" else "static"
             )
 
-        input_sticker = _mk_sticker(emoji)
-
         async def _create_with_fallback(name, title):
+            # NOTE: _mk_sticker é chamado a cada tentativa (BytesIO novo),
+            # pois o objeto anterior pode ter sido consumido numa tentativa falha.
             try:
                 await bot.create_new_sticker_set(
                     user_id=user.id,
                     name=name,
                     title=title,
-                    stickers=[input_sticker]
+                    stickers=[_mk_sticker(emoji)]
                 )
             except Exception as e:
                 # Telegram rejeitou o emoji → tenta com o padrão (port do Go)
@@ -368,7 +393,7 @@ async def cmd_kang(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await bot.add_sticker_to_set(
                     user_id=user.id,
                     name=name,
-                    sticker=input_sticker
+                    sticker=_mk_sticker(emoji)
                 )
             except Exception as e:
                 if _is_emoji_error(e) and emoji != "😄":
@@ -380,51 +405,79 @@ async def cmd_kang(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 else:
                     raise
 
-        pack_name, is_new = await _resolve_pack(bot, user, me, pack_type)
-
-        if is_new:
-            await _create_with_fallback(
-                pack_name,
-                f"{user.first_name}'s Stickers",
-            )
-
-            save_pack(user.id, pack_type, pack_name, 1)
-
+        async def _ok(name):
             keyboard = InlineKeyboardMarkup(
                 [[InlineKeyboardButton(
                     "📦 Abrir pack",
-                    url=f"https://t.me/addstickers/{pack_name}"
+                    url=f"https://t.me/addstickers/{name}"
                 )]]
             )
-
             await status.edit_text(
                 "✨ <b>Figurinha roubada com sucesso!</b>",
                 parse_mode="HTML",
                 reply_markup=keyboard
             )
+
+        title = f"{user.first_name}'s Stickers"
+        cands = _pack_candidates(user, me, pack_type)
+
+        for pack_name in cands:
+            is_legacy = f"_{user.id}_by_" in pack_name
+            try:
+                s = await bot.get_sticker_set(pack_name)
+            except Exception as e:
+                if not _is_not_found_error(e):
+                    continue  # erro de rede/outro: tenta o próximo
+                if is_legacy:
+                    continue  # nome livre com id: prefere criar por username
+                try:
+                    await _create_with_fallback(pack_name, title)
+                except Exception as e2:
+                    if (_is_occupied_error(e2) or _is_not_found_error(e2)
+                            or _is_full_error(e2)):
+                        continue  # nome pego/ruim: tenta o próximo
+                    raise
+                save_pack(user.id, pack_type, pack_name, 1)
+                await _ok(pack_name)
+                return
+            # pack existe: tenta adicionar
+            if len(s.stickers) >= 120:
+                continue  # cheio: tenta o próximo
+            if not _set_matches_type(s, pack_type):
+                continue  # tipo trocado (estático x vídeo): tenta o próximo
+            try:
+                await _add_with_fallback(pack_name)
+            except Exception as e:
+                if (_is_not_found_error(e) or _is_occupied_error(e)
+                        or _is_full_error(e)):
+                    # dono diferente, tipo errado ou pack sumiu/encheu
+                    # (era o crash Stickerset_invalid): limpa o cache e segue
+                    del_pack(user.id, pack_type, pack_name)
+                    continue
+                raise
+            try:
+                s2 = await bot.get_sticker_set(pack_name)
+                save_pack(user.id, pack_type, pack_name, len(s2.stickers))
+            except Exception:
+                row = get_active_pack(user.id, pack_type)
+                save_pack(user.id, pack_type, pack_name, (row[1] if row else 0) + 1)
+            await _ok(pack_name)
             return
 
-        await _add_with_fallback(pack_name)
-
+        # último recurso: nome com timestamp (sempre por username, nunca id)
         try:
-            s = await bot.get_sticker_set(pack_name)
-            save_pack(user.id, pack_type, pack_name, len(s.stickers))
+            uname = _clean_username(getattr(user, "username", None)) or "pack"
+            fb = _fit_pack_name(
+                "v" if pack_type == "video" else "a",
+                f"{uname}{int(time.time()) % 100000}", me.username)
+            await _create_with_fallback(fb, title)
+            save_pack(user.id, pack_type, fb, 1)
+            await _ok(fb)
+            return
         except Exception:
-            row = get_active_pack(user.id, pack_type)
-            save_pack(user.id, pack_type, pack_name, (row[1] if row else 0) + 1)
-
-        keyboard = InlineKeyboardMarkup(
-            [[InlineKeyboardButton(
-                "📦 Abrir pack",
-                url=f"https://t.me/addstickers/{pack_name}"
-            )]]
-        )
-
-        await status.edit_text(
-            "✨ <b>Figurinha roubada com sucesso!</b>",
-            parse_mode="HTML",
-            reply_markup=keyboard
-        )
+            pass
+        await status.edit_text("❌ Não consegui salvar no pack agora, tente de novo em 1 min.")
+        return
 
     except Exception as e:
         if str(e) == "no_username" or "sem @username" in str(e):
