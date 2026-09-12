@@ -355,7 +355,9 @@ def base_ydl_opts(extra=None) -> dict:
         'buffersize': 4 * 1024 * 1024,
         'http_chunk_size': None,
         'user_agent': 'Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36',
-        'js_runtimes': {'node': {}},
+        # Deno resolve o challenge EJS do YouTube melhor que o Node;
+        # node fica de fallback. (Forçar só node quebrava vídeos com challenge novo.)
+        'js_runtimes': {'deno': {}, 'node': {}},
         'extractor_args': {'youtube': {'player_client': ['android', 'web', 'mweb', 'web_embedded']}},
     }
     if os.path.exists(cp := find_cookies()):
@@ -677,8 +679,8 @@ async def process_download(update, context, url, status_msg, mode, resolution, t
             if "sign in" in low or "bot" in low or "login" in low or "cookies" in low:
                 msg += "\n\n🍪 YouTube pediu login. Crie/atualize o arquivo `cookies.txt` (exporte do navegador logado) e tente de novo."
             elif "signature" in low or "challenge" in low or "reload" in low or "javascript" in low or "ejs" in low:
-                msg += ("\nFalta o motor JavaScript do yt-dlp."
-                        "\nNa VM: `sudo apt install -y nodejs` + `.venv/bin/pip install -U \"yt-dlp[default]\"` e reinicie o bot.")
+                msg += ("\nFalta o motor JavaScript do yt-dlp (challenge EJS do YouTube)."
+                        "\nNa VM: instale o Deno (`curl -fsSL https://deno.land/install.sh | sudo DENO_INSTALL=/usr/local sh`) e reinicie o bot.")
             elif "private" in low or "unavailable" in low or "not available" in low:
                 msg += "\nVídeo privado/indisponível ou sem formato liberado sem login. Teste com `cookies.txt`."
             elif last_err:

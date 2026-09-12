@@ -25,6 +25,13 @@ sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
 sudo apt-get clean
 sudo rm -rf /var/lib/apt/lists/*
 node --version || echo "AVISO: nodejs ausente — yt-dlp pode falhar em challenge JS"
+# Deno: runtime JS preferido do yt-dlp p/ o challenge EJS do YouTube (tem build ARM64)
+if ! command -v deno >/dev/null; then
+  echo "Instalando Deno..."
+  curl -fsSL https://deno.land/install.sh | sudo DENO_INSTALL=/usr/local sh \
+    || echo "AVISO: Deno falhou — vídeos com challenge EJS podem falhar"
+fi
+deno --version || true
 ffmpeg -version | head -1
 aria2c --version | head -1
 
