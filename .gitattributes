@@ -1,0 +1,4 @@
+# Garante LF nos scripts mesmo clonando no Windows
+oracle/*.sh text eol=lf
+oracle/bot.service text eol=lf
+oracle/env.example text eol=lf

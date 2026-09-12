@@ -18,6 +18,28 @@ from telegram.ext import ContextTypes
 
 DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kang.db")
 
+
+def _kang_tmp_base():
+    """Mesma ideia do downloader: RAM na Oracle (/dev/shm), disco no resto."""
+    env = (os.getenv("BOT_TMPDIR") or "").strip()
+    if env:
+        try:
+            os.makedirs(env, exist_ok=True)
+            return env
+        except Exception:
+            pass
+    for cand in ("/dev/shm/bot-tmp",):
+        try:
+            if os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK):
+                os.makedirs(cand, exist_ok=True)
+                return cand
+        except Exception:
+            pass
+    return None
+
+
+_KANG_TMP = _kang_tmp_base()
+
 def init_db():
     conn = sqlite3.connect(DB_PATH, timeout=15)
     cur = conn.cursor()
@@ -83,11 +105,14 @@ def video_to_webm(inp: str, out: str):
     """Converte p/ sticker .webm ≤256KB (escada de perfis até caber)."""
     profiles = [(30, "500k"), (24, "350k"), (20, "280k"),
                 (15, "180k"), (10, "120k")]
+    # Ampere 4c: libvpx-vp9 escala bem com threads + row-mt.
+    nth = str(max(1, min(8, os.cpu_count() or 4)))
     last = 0
     for fps, bitrate in profiles:
         subprocess.run(
             [
                 "ffmpeg", "-y", "-loglevel", "error",
+                "-threads", nth,
                 "-i", inp,
                 "-t", "3",
                 "-an",
@@ -95,7 +120,8 @@ def video_to_webm(inp: str, out: str):
                 "-c:v", "libvpx-vp9",
                 "-b:v", bitrate,
                 "-deadline", "good",
-                "-cpu-used", "2",
+                "-cpu-used", "4" if (os.cpu_count() or 0) >= 4 else "2",
+                "-row-mt", "1",
                 "-pix_fmt", "yuv420p",
                 out
             ],
@@ -555,7 +581,7 @@ async def cmd_kang(update: Update, context: ContextTypes.DEFAULT_TYPE):
             media = reply.animation or reply.video
             tg = await bot.get_file(media.file_id)
 
-            with tempfile.TemporaryDirectory() as td:
+            with tempfile.TemporaryDirectory(dir=_KANG_TMP) as td:
                 inp = os.path.join(td, "in")
                 out = os.path.join(td, "out.webm")
                 await tg.download_to_drive(inp)
@@ -584,7 +610,7 @@ async def cmd_kang(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 emoji = "📄"
             elif mime.startswith("video/"):
                 pack_type = "video"
-                with tempfile.TemporaryDirectory() as td:
+                with tempfile.TemporaryDirectory(dir=_KANG_TMP) as td:
                     inp = os.path.join(td, "in")
                     out = os.path.join(td, "out.webm")
                     await tg.download_to_drive(inp)

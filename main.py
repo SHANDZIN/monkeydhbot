@@ -25,7 +25,7 @@ from games.memoria import callback_memoria
 from games.minas import callback_minas
 from lobby import cmd_jogar, callback_lobby
 from media.youtube import cmd_yt, youtube_button_handler, YOUTUBE_API_KEY, api_selftest
-from media.downloader import download_worker, user_flood_map, cookies_status, find_cookies, N_DL_WORKERS, MAX_WORKERS, IS_TERMUX, cookies_doc_handler
+from media.downloader import download_worker, user_flood_map, cookies_status, find_cookies, N_DL_WORKERS, MAX_WORKERS, cookies_doc_handler
 from media.autodl import auto_dl
 from rotina import contar_msg, rotina_loop, cmd_backup, limpeza_diaria, cmd_restart, cmd_atualizar, cmd_restaurar
 from utils import cmd_dolar, cmd_clima, cmd_speed, cmd_specs
@@ -102,7 +102,7 @@ def main():
 
     print(f"🍪 cookies: {cookies_status()} [{find_cookies()}]")
     print(f"⚙️ workers: {N_DL_WORKERS} downloads simultâneos, {MAX_WORKERS} threads")
-    print(f"📱 perfil: {'Termux (leve)' if IS_TERMUX else 'PC (potente)'}")
+    print(f"📱 perfil: Oracle Ampere ARM (4 downloads, {MAX_WORKERS} threads, tmpfs na RAM)")
     if YOUTUBE_API_KEY:
         print(f"🔑 YouTube API: configurada ({len(YOUTUBE_API_KEY)} chars) — busca reserva ativa")
     else:

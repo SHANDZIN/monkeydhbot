@@ -172,11 +172,17 @@ async def cmd_clima(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("❌ Não achei. Tente só o nome da cidade (`/clima Valença`).")
 
 
-def _dono(uid):
+def owner_id():
+    """ID do dono: OWNER_ID (atual) ou ADMIN_ID (legado, mantido p/ .env antigo)."""
     try:
-        return int(os.getenv("OWNER_ID") or 0) == uid
+        return int(os.getenv("OWNER_ID") or os.getenv("ADMIN_ID") or 0)
     except (ValueError, TypeError):
-        return False
+        return 0
+
+
+def _dono(uid):
+    oid = owner_id()
+    return bool(oid) and oid == uid
 
 
 def _curto(cpu_model):
@@ -188,6 +194,7 @@ def _curto(cpu_model):
     nome = re.sub(r"\s+\d+-Core Processor", "", nome)
     nome = re.sub(r"\s+Processor$", "", nome)
     nome = re.sub(r"\s+", " ", nome.split("@")[0]).strip()
+    # ARM Ampere: "Neoverse-N1" etc. já é curto — mantém.
     return nome or cpu_model
 
 
@@ -233,17 +240,38 @@ async def cmd_specs(update: Update, context: ContextTypes.DEFAULT_TYPE):
         import platform
         cpu_model = platform.machine()
         nucleos = threads = 0
+        arm_model = ""
         try:
             with open('/proc/cpuinfo') as f:
                 for line in f:
                     if line.startswith(('model name', 'Hardware', 'Processor')) and cpu_model == platform.machine():
                         cpu_model = line.split(':', 1)[1].strip()
+                    elif line.startswith('Model') and not arm_model:
+                        # ARM (ex. Raspberry / alguns hypervisors)
+                        arm_model = line.split(':', 1)[1].strip()
                     elif line.startswith('cpu cores') and not nucleos:
                         nucleos = int(line.split(':')[1])
                     elif line.startswith('siblings') and not threads:
                         threads = int(line.split(':')[1])
         except Exception:
             pass
+        # ARM Ampere: cpuinfo raramente tem 'model name' — cai em aarch64 puro.
+        # Tenta lscpu como fallback (mostra Neoverse-N1).
+        if cpu_model in ("aarch64", "arm64", "ARM"):
+            try:
+                import subprocess as _sp
+                r = _sp.run(['lscpu'], capture_output=True, text=True, timeout=5)
+                for ln in (r.stdout or "").splitlines():
+                    if ln.strip().startswith(("Model name:", "Model:")):
+                        cpu_model = ln.split(":", 1)[1].strip()
+                        break
+                else:
+                    if arm_model:
+                        cpu_model = arm_model
+                    else:
+                        cpu_model = "Ampere Neoverse-N1 (ARM)"
+            except Exception:
+                cpu_model = arm_model or "Ampere Neoverse-N1 (ARM)"
         n_log = os.cpu_count() or 0
         if nucleos and threads and threads != nucleos:
             cpu_linha = f"{_curto(cpu_model)} ({nucleos}/{threads})"
@@ -269,11 +297,13 @@ async def cmd_specs(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except Exception:
             pass
         du = shutil.disk_usage(os.path.expanduser("~"))
+        free_gb = du.free / (1024**3)
+        disco_txt = f"{free_gb:.1f} GB livres" if free_gb < 10 else f"{free_gb:.0f} GB livres"
         await update.message.reply_text(
             "🖥️ Máquina\n\n"
             f"💻 CPU:  {cpu_linha}\n"
             + (f"🧠 RAM:  {(mem_t - mem_f) / 1024:.1f}/{mem_t / 1024:.1f} GB em uso\n" if mem_t else "")
-            + f"💾 DISCO: {du.free / (1024**3):.0f} GB livres\n"
+            + f"💾 DISCO: {disco_txt}\n"
             + (f"⏱️ TEMPO ATIVO: {up}" if up else ""))
     except Exception:
         await update.message.reply_text("❌ Não consegui ler o hardware.")

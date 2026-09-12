@@ -1,25 +1,83 @@
-# 🐵 MonkeyDhBot
+# 🐵 MonkeyDhBot (branch Oracle)
 
 Bot de Telegram: downloads, figurinhas, ficha de celular e jogos.
 
 Manda `/help` no bot p/ ver os comandos.
 
-## Rodar (Termux)
+## Rodar na Oracle Cloud (Ampere A1 — ARM 4c/24GB, recomendado)
+
+Pré-requisitos: VM Ampere A1 com Ubuntu 22.04/24.04, acesso SSH com sudo
+e o repo clonável pela VM. Telegram só usa saída HTTPS — não precisa
+abrir porta de entrada além do SSH.
+
+### 1. Instalação
 
 ```bash
-pkg install python ffmpeg nodejs aria2 -y
-pip install -r requirements.txt
-python main.py
+git clone <seu-repo> ~/bot && cd ~/bot
+chmod +x oracle/*.sh && ./oracle/install.sh
 ```
 
-## Config (.env)
+O `install.sh` instala `python3-venv`, `ffmpeg`, `aria2`, `nodejs` e `git`
+(builds `arm64` via apt), cria a venv, configura downloads na RAM
+(`/dev/shm/bot-tmp`, zero disco e mais rápido no ffmpeg) e registra o
+serviço systemd `bot` (restart automático + journal limitado a 100MB).
+
+### 2. Configuração (.env)
+
+```bash
+nano .env   # copiado de oracle/env.example no install
+```
 
 ```
-BOT_TOKEN=
+BOT_TOKEN=            # obrigatório (@BotFather)
+OWNER_ID=             # seu id (trava /backup, /specs, /atualizar, cookies)
 YOUTUBE_API_KEY=      # opcional, busca reserva
-OWNER_ID=             # opcional, seu id (trava /backup e cookies)
-DL_WORKERS=2          # downloads simultâneos
-DL_THREADS=6
+DL_WORKERS=4          # defaults já otimizados p/ 4c/24GB
+DL_THREADS=16
+DL_FRAGMENTS=8
+ARIA_SPLIT=16
+BOT_TMPDIR=/dev/shm/bot-tmp
 ```
 
-`cookies.txt` destrava qualidade do YouTube: mande o arquivo no PV do bot que ele ativa sozinho.
+O bot auto-detecta a VM (`/specs` mostra `Oracle Ampere ARM`).
+
+### 3. Subir e acompanhar
+
+```bash
+sudo systemctl start bot && sudo journalctl -u bot -f
+```
+
+Confirme no Telegram (como dono): `/specs` (4 cores / ~24GB) e `/speed`.
+
+### 4. Repo privado (SSH, uma vez só)
+
+O `/atualizar` faz `git pull` na VM, então repo privado precisa de auth
+não-interativa. Rode **como o mesmo usuário do serviço** (`User=` no
+`bot.service`, geralmente o seu login):
+
+```bash
+./oracle/git-ssh.sh
+# cadastre a chave exibida em GitHub > repo > Settings > Deploy keys (read-only)
+./oracle/git-ssh.sh --test   # esperado: "Hi USER! You've successfully authenticated"
+sudo systemctl restart bot
+```
+
+### 5. Atualizar e reiniciar
+
+- `/atualizar` (dono, no Telegram): `git pull` + `pip install` + restart.
+  Se o `pip` falhar, ele **não reinicia** (mantém a versão antiga).
+- `/reiniciar` (dono): só reinicia, sem `git pull`. Funciona sob systemd.
+- Via SSH: `./oracle/update.sh` (pull + deps + `systemctl restart`) e
+  `./oracle/check.sh` (CPU/RAM/disco/rede + dica de expansão de disco).
+
+### 6. Problemas comuns
+
+- `/atualizar` diz "privado sem auth": refaça o passo 4 com o usuário certo
+  (`whoami` ≠ usuário do serviço é a causa mais comum).
+- Disco cheio (`df -h /`): a Oracle dá até 200GB grátis no boot volume.
+  Amplie no console OCI (volume de inicialização → 100-150GB) e na VM:
+  `sudo growpart /dev/sda 1 && sudo resize2fs /dev/sda1` (ajuste o device
+  via `lsblk` se for diferente).
+- YouTube pedindo login / qualidade baixa: mande um `cookies.txt`
+  Netscape no PV do bot (ele ativa na hora) — `🍪` no log do boot mostra o status.
+- Não use Docker aqui: a imagem come ~1GB à toa; systemd + venv é mais leve.

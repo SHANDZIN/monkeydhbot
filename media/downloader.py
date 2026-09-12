@@ -20,21 +20,12 @@ def _int_env(key, default):
         return default
 
 
-def _is_termux():
-    return (
-        os.environ.get("PREFIX", "").startswith("/data/data/com.termux")
-        or os.path.isdir("/data/data/com.termux")
-    )
-
-
-IS_TERMUX = _is_termux()
-
-# Termux (celular): pouca RAM/CPU — defaults menores.
-# Pode sobrescrever no .env: DL_THREADS=3 DL_WORKERS=1
-MAX_WORKERS = _int_env("DL_THREADS", 3 if IS_TERMUX else 8)
-N_DL_WORKERS = _int_env("DL_WORKERS", 2 if IS_TERMUX else 3)
-N_FRAGMENTS = _int_env("DL_FRAGMENTS", 4 if IS_TERMUX else 8)
-ARIA_SPLIT = _int_env("ARIA_SPLIT", 8 if IS_TERMUX else 16)
+# Branch Oracle Ampere A1 (4 OCPU ARM / 24GB): sem perfis, defaults fixos altos.
+# Ajuste fino via .env: DL_THREADS / DL_WORKERS / DL_FRAGMENTS / ARIA_SPLIT.
+MAX_WORKERS = _int_env("DL_THREADS", 16)
+N_DL_WORKERS = _int_env("DL_WORKERS", 4)
+N_FRAGMENTS = _int_env("DL_FRAGMENTS", 8)
+ARIA_SPLIT = _int_env("ARIA_SPLIT", 16)
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 
@@ -47,7 +38,7 @@ def find_cookies():
 
 
 pool_dl = concurrent.futures.ThreadPoolExecutor(max_workers=MAX_WORKERS)
-pool_busca = concurrent.futures.ThreadPoolExecutor(max_workers=2)
+pool_busca = concurrent.futures.ThreadPoolExecutor(max_workers=4)
 download_queue = Queue()
 active_downloads = set()
 cancel_tokens = {}
@@ -186,7 +177,7 @@ async def send_with_retry(coro_factory, chat_id, what="envio", retries=3):
 async def cookies_doc_handler(update, context):
     """Restore reverso: recebe cookies.txt no PV e ativa na hora.
 
-    Só documento .txt no privado (e só OWNER_ID, se definido no .env).
+    Só documento .txt no privado (e só o dono: OWNER_ID ou ADMIN_ID no .env).
     Valida formato Netscape + conta cookies do youtube, rotaciona o
     antigo p/ .bak e limpa o cache do cookies_status().
     """
@@ -194,7 +185,7 @@ async def cookies_doc_handler(update, context):
     if not msg or not msg.document:
         return
     try:
-        owner = int(os.getenv("OWNER_ID") or 0)
+        owner = int(os.getenv("OWNER_ID") or os.getenv("ADMIN_ID") or 0)
     except (ValueError, TypeError):
         owner = 0
     if not owner or update.effective_user.id != owner:
@@ -327,6 +318,29 @@ def cookies_status() -> str:
     return res
 
 
+def _tmp_base():
+    """Diretório-pai p/ downloads temporários: RAM (/dev/shm, ~12GB na VM).
+    tmpfs é mais rápido que SSD p/ ffmpeg e poupa o disco."""
+    env = (os.getenv("BOT_TMPDIR") or "").strip()
+    if env:
+        try:
+            os.makedirs(env, exist_ok=True)
+            return env
+        except Exception:
+            pass
+    for cand in ("/dev/shm/bot-tmp", "/run/user/1000/bot-tmp"):
+        try:
+            os.makedirs(cand, exist_ok=True)
+            if os.access(cand, os.W_OK):
+                return cand
+        except Exception:
+            continue
+    return None
+
+
+_TMP_BASE = _tmp_base()
+
+
 def base_ydl_opts(extra=None) -> dict:
     opts = {
         'quiet': True,
@@ -334,11 +348,11 @@ def base_ydl_opts(extra=None) -> dict:
         'nocheckcertificate': True,
         'geo_bypass': True,
         'noplaylist': True,
-        'retries': 5 if IS_TERMUX else 3,
-        'socket_timeout': 30 if IS_TERMUX else 20,
+        'retries': 3,
+        'socket_timeout': 20,
         'noprogress': True,
         'concurrent_fragment_downloads': N_FRAGMENTS,
-        'buffersize': 1024 * 1024,
+        'buffersize': 4 * 1024 * 1024,
         'http_chunk_size': None,
         'user_agent': 'Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36',
         'js_runtimes': {'node': {}},
@@ -637,7 +651,7 @@ async def process_download(update, context, url, status_msg, mode, resolution, t
         await edit_status(status_msg, "❌ Link do YouTube incompleto (ID cortado). Copie o link inteiro.")
         return
 
-    with tempfile.TemporaryDirectory() as tmpdir:
+    with tempfile.TemporaryDirectory(dir=_TMP_BASE) as tmpdir:
         loop = asyncio.get_running_loop()
         progress = DownloadProgressBar(loop, status_msg)
         stop_action = start_chat_action(
@@ -663,8 +677,8 @@ async def process_download(update, context, url, status_msg, mode, resolution, t
             if "sign in" in low or "bot" in low or "login" in low or "cookies" in low:
                 msg += "\n\n🍪 YouTube pediu login. Crie/atualize o arquivo `cookies.txt` (exporte do navegador logado) e tente de novo."
             elif "signature" in low or "challenge" in low or "reload" in low or "javascript" in low or "ejs" in low:
-                msg += ("\nFalta o motor JavaScript do yt-dlp (comum no Termux)."
-                        "\nRode no Termux: `pkg install nodejs -y` + `pip install -U \"yt-dlp[default]\"` e reinicie o bot.")
+                msg += ("\nFalta o motor JavaScript do yt-dlp."
+                        "\nNa VM: `sudo apt install -y nodejs` + `.venv/bin/pip install -U \"yt-dlp[default]\"` e reinicie o bot.")
             elif "private" in low or "unavailable" in low or "not available" in low:
                 msg += "\nVídeo privado/indisponível ou sem formato liberado sem login. Teste com `cookies.txt`."
             elif last_err:
@@ -734,7 +748,7 @@ async def process_download(update, context, url, status_msg, mode, resolution, t
             ydl_opts['external_downloader'] = 'aria2c'
             ydl_opts['external_downloader_args'] = ['--min-split-size=1M', f'--max-connection-per-server={ARIA_SPLIT}', f'--split={ARIA_SPLIT}']
         else:
-            print("ℹ️ aria2c ausente (`pkg install -y aria2` acelera HLS/fragmentado).")
+            print("ℹ️ aria2c ausente (`sudo apt install -y aria2` acelera HLS/fragmentado).")
 
         downloaded = False
         for attempt in (1, 2):

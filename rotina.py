@@ -5,7 +5,7 @@ import sqlite3
 import os
 from telegram import Update
 from telegram.ext import ContextTypes
-from utils import moedas_texto, clima_chats, clima_texto
+from utils import moedas_texto, clima_chats, clima_texto, owner_id
 
 BASE_ROT = os.path.dirname(os.path.abspath(__file__))
 DB_ROT = os.path.join(BASE_ROT, "rotina.db")
@@ -125,10 +125,7 @@ _DESTINOS_DB = {
 
 
 async def cmd_restaurar(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    try:
-        owner = int(os.getenv("OWNER_ID") or 0)
-    except (ValueError, TypeError):
-        owner = 0
+    owner = owner_id()
     if not owner or update.effective_user.id != owner:
         await update.message.reply_text("🔒 Somente o dono.")
         return
@@ -172,6 +169,28 @@ async def limpeza_diaria():
             sz = _vacuum(p)
             if sz >= 0:
                 res[os.path.basename(p)] = sz
+        # Oracle/VM: limpa sobras do RAM-disk (download interrompido) >24h
+        try:
+            tmpd = (os.getenv("BOT_TMPDIR") or "/dev/shm/bot-tmp").strip()
+            if os.path.isdir(tmpd):
+                agora = time.time()
+                n = 0
+                for nome in os.listdir(tmpd):
+                    fp = os.path.join(tmpd, nome)
+                    try:
+                        if agora - os.path.getmtime(fp) > 86400:
+                            if os.path.isdir(fp):
+                                import shutil as _sh
+                                _sh.rmtree(fp, ignore_errors=True)
+                            else:
+                                os.unlink(fp)
+                            n += 1
+                    except Exception:
+                        pass
+                if n:
+                    res["tmp_limp"] = n
+        except Exception:
+            pass
         return res
     res = await asyncio.to_thread(_work)
     print(f"🧹 limpeza diária: {res}")
@@ -192,17 +211,14 @@ async def _exec_backup(bot, dest):
 
 
 async def cmd_backup(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Manda os .db do bot como documentos (backup anti-desastre do Termux).
+    """Manda os .db do bot como documentos (backup anti-desastre).
 
     Só no privado — ou p/ OWNER_ID no .env. Fora disso, recusa (vazaria dados).
     """
     msg = update.message
     chat = update.effective_chat
     uid = update.effective_user.id
-    try:
-        owner = int(os.getenv("OWNER_ID") or 0)
-    except (ValueError, TypeError):
-        owner = 0
+    owner = owner_id()
     if not owner or uid != owner:
         await msg.reply_text("🔒 `/backup` somente para o dono (OWNER_ID no .env).")
         return
@@ -218,11 +234,8 @@ async def cmd_backup(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_restart(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Reinicia o bot (dono). Uso: git pull no Termux + /restart no Telegram."""
-    try:
-        owner = int(os.getenv("OWNER_ID") or 0)
-    except (ValueError, TypeError):
-        owner = 0
+    """Reinicia o bot (dono). Uso: /atualizar ou git pull + /reiniciar no Telegram."""
+    owner = owner_id()
     if not owner or update.effective_user.id != owner:
         await update.message.reply_text("🔒 Somente o dono.")
         return
@@ -261,12 +274,10 @@ def _resumir_pull(log):
 
 
 async def cmd_atualizar(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """git pull + restart (dono). Repo precisa estar acessível sem senha:
-    público, ou SSH configurado, ou credencial salva no Termux."""
-    try:
-        owner = int(os.getenv("OWNER_ID") or 0)
-    except (ValueError, TypeError):
-        owner = 0
+    """git pull + pip install + restart (dono). Repo privado precisa de auth
+    não-interativa: chave SSH deploy (recomendado, ver oracle/git-ssh.sh)
+    ou credencial salva. Funciona sob systemd (execv mantém o mesmo PID)."""
+    owner = owner_id()
     if not owner or update.effective_user.id != owner:
         await update.message.reply_text("🔒 Somente o dono.")
         return
@@ -285,6 +296,16 @@ async def cmd_atualizar(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         log = out.decode("utf-8", "replace").strip()[-1200:] or "(sem saída)"
         if proc.returncode != 0:
+            low = log.lower()
+            if ("permission denied" in low or "could not read" in low
+                    or "authentication failed" in low or "repository not found" in low
+                    or "could not resolve hostname" in low):
+                await status.edit_text(
+                    "❌ Sem acesso ao repo (privado sem auth).\n\n"
+                    "Na VM, rode `oracle/git-ssh.sh`, cadastre a chave como "
+                    "Deploy key (read-only) no GitHub e troque o remote p/ SSH.",
+                    disable_web_page_preview=True)
+                return
             await status.edit_text(f"❌ git pull falhou:\n{log}",
                                    disable_web_page_preview=True)
             return
@@ -293,6 +314,31 @@ async def cmd_atualizar(update: Update, context: ContextTypes.DEFAULT_TYPE):
                                    disable_web_page_preview=True)
             return
         resumo = _resumir_pull(log)
+        # instala deps novas antes de reiniciar (senão o restart quebra)
+        await status.edit_text(f"✅ Atualizado: {resumo}\n\n📦 Instalando dependências...",
+                               disable_web_page_preview=True)
+        try:
+            import sys as _sys
+            proc2 = await asyncio.create_subprocess_exec(
+                _sys.executable, "-m", "pip", "install", "--no-cache-dir",
+                "-q", "-r", os.path.join(BASE_ROT, "requirements.txt"),
+                cwd=BASE_ROT,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT)
+            try:
+                out2, _ = await asyncio.wait_for(proc2.communicate(), timeout=300)
+            except asyncio.TimeoutError:
+                proc2.kill()
+                await status.edit_text("❌ `pip install` travou (300s). Não reiniciei — versão antiga segue rodando.")
+                return
+            if proc2.returncode != 0:
+                log2 = out2.decode("utf-8", "replace").strip()[-800:]
+                await status.edit_text(f"❌ pip install falhou, não reiniciei:\n{log2}",
+                                       disable_web_page_preview=True)
+                return
+        except Exception as e:
+            await status.edit_text(f"❌ pip install falhou, não reiniciei: {str(e)[:200]}")
+            return
         await status.edit_text(f"✅ Atualizado: {resumo}\n\n🔄 Reiniciando...",
                                disable_web_page_preview=True)
         await asyncio.sleep(1)
@@ -306,7 +352,7 @@ async def cmd_atualizar(update: Update, context: ContextTypes.DEFAULT_TYPE):
             pass
         os.execv(sys.executable, [sys.executable, os.path.join(BASE_ROT, "main.py")])
     except FileNotFoundError:
-        await status.edit_text("❌ git não instalado (`pkg install -y git`).")
+        await status.edit_text("❌ git não instalado (`sudo apt install -y git`).")
     except Exception as e:
         await status.edit_text(f"❌ Erro: {str(e)[:200]}")
 
@@ -360,10 +406,7 @@ async def rotina_loop(app):
 
             if wd == 6 and hm == '22:00' and ('bak', dia) not in enviados:
                 enviados.add(('bak', dia))
-                try:
-                    owner = int(os.getenv("OWNER_ID") or 0)
-                except (ValueError, TypeError):
-                    owner = 0
+                owner = owner_id()
                 if owner and await _exec_backup(bot, owner):
                     try:
                         await bot.send_message(chat_id=owner, text="💾 Backup automático semanal.")
