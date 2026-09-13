@@ -777,7 +777,7 @@ async def process_download(update, context, url, status_msg, mode, resolution, t
             return
 
         t_download = time.time() - t0 - t_extract
-        print(f"⏱️ extração: {t_extract:.1f}s • download: {t_download:.1f}s | url={url}")
+        print(f"⏱️ extração: {t_extract:.1f}s • download: {t_download:.1f}s • conversão: {t_conv:.1f}s | url={url}")
 
         title = (txt(info.get("title", title_hint)) if info else txt(title_hint)) or "media"
         try:
@@ -811,6 +811,7 @@ async def process_download(update, context, url, status_msg, mode, resolution, t
         thumb_path = None
 
         real_w, real_h = (0, 0)
+        t_conv = 0.0
 
         if mode == 'audio':
             if has_ffmpeg():
@@ -832,11 +833,14 @@ async def process_download(update, context, url, status_msg, mode, resolution, t
                 if thumb_path: cmd.extend(['-i', thumb_path, '-map', '0:a', '-map', '1:v', '-disposition:v', 'attached_pic'])
                 cmd.extend(['-c:a', 'libmp3lame', '-q:a', '4', final_mp3])
 
+                t0_conv = time.time()
                 try:
                     subprocess.run(cmd, check=True, capture_output=True, timeout=120)
                     if os.path.exists(final_mp3): final_path = final_mp3
                 except Exception as e:
                     print(f"ffmpeg falhou, enviando original: {e}")
+                finally:
+                    t_conv = time.time() - t0_conv
             else:
                 print("⚠️ ffmpeg não encontrado: enviando áudio sem converter para MP3.")
 
