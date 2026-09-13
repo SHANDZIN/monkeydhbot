@@ -688,6 +688,8 @@ async def process_download(update, context, url, status_msg, mode, resolution, t
                         "\nNa VM: instale o Deno (`curl -fsSL https://deno.land/install.sh | sudo DENO_INSTALL=/usr/local sh`) e reinicie o bot.")
             elif "private" in low or "unavailable" in low or "not available" in low:
                 msg += "\nVídeo privado/indisponível ou sem formato liberado sem login. Teste com `cookies.txt`."
+            elif "max-filesize" in low or "larger than" in low:
+                msg += "\nÁudio grande demais (mix/show longo >60MB). Tente um vídeo mais curto."
             elif last_err:
                 msg += f"\n`{last_err[:200]}`"
             try:
@@ -696,52 +698,61 @@ async def process_download(update, context, url, status_msg, mode, resolution, t
                 pass
             stop_action()
 
-        # FASE 1 — extrai metadados SEM baixar (1x).
+        # ÁUDIO = fase única: pula a extração prévia (poupa ~5s de challenge
+        # EJS por música). Formato genérico m4a + teto de 60MB que aborta o
+        # download antes de estourar o limite do Telegram (fail-fast sem a fase 1).
+        # VÍDEO = duas fases (escolha de resolução + fail-fast de tamanho).
         last_err = ""
         info = None
-        for attempt in (1, 2):
+        t_extract = 0.0
+        spec = 'bestaudio[ext=m4a]/bestaudio/best'
+        if mode == 'audio':
+            print(f"📦 áudio direto (fase única) | url={url}")
+        else:
+            # FASE 1 — extrai metadados SEM baixar (1x).
+            for attempt in (1, 2):
+                try:
+                    snapshot = dict(base_ydl_opts())
+                    info = await loop.run_in_executor(
+                        pool_dl,
+                        lambda o=snapshot: yt_dlp.YoutubeDL(o).extract_info(url, download=False),
+                    )
+                    if info:
+                        break
+                except Exception as e:
+                    last_err = str(e)[:500]
+                    print(f"Extração falhou (tent. {attempt}): {last_err[:150]}")
+                    await asyncio.sleep(2)
+
+            if not info:
+                await _fail(last_err)
+                return
+
+            t_extract = time.time() - t0
+
+            info = _first_entry(info)
             try:
-                snapshot = dict(base_ydl_opts())
-                info = await loop.run_in_executor(
-                    pool_dl,
-                    lambda o=snapshot: yt_dlp.YoutubeDL(o).extract_info(url, download=False),
-                )
-                if info:
-                    break
-            except Exception as e:
-                last_err = str(e)[:500]
-                print(f"Extração falhou (tent. {attempt}): {last_err[:150]}")
-                await asyncio.sleep(2)
+                _fmts = info.get('formats') or []
+                _n_url = sum(1 for f in _fmts if (f.get('url') or '').startswith('http'))
+                _n_aud = sum(1 for f in _fmts
+                             if (f.get('vcodec') or 'none') == 'none'
+                             and (f.get('acodec') or 'none') != 'none')
+                print(f"🔎 formatos: {len(_fmts)} total, {_n_url} com URL, {_n_aud} faixas áudio | url={url}")
+            except Exception:
+                pass
+            spec, desc, est_mb = _pick_format(info, mode, cap_h, can_merge)
+            try:
+                dur0 = float(info.get('duration') or 0)
+            except (ValueError, TypeError):
+                dur0 = 0
+            print(f"📦 formato escolhido: {desc} ~{est_mb:.1f}MB p/ modo={mode} | url={url}")
 
-        if not info:
-            await _fail(last_err)
-            return
-
-        t_extract = time.time() - t0
-
-        info = _first_entry(info)
-        try:
-            _fmts = info.get('formats') or []
-            _n_url = sum(1 for f in _fmts if (f.get('url') or '').startswith('http'))
-            _n_aud = sum(1 for f in _fmts
-                         if (f.get('vcodec') or 'none') == 'none'
-                         and (f.get('acodec') or 'none') != 'none')
-            print(f"🔎 formatos: {len(_fmts)} total, {_n_url} com URL, {_n_aud} faixas áudio | url={url}")
-        except Exception:
-            pass
-        spec, desc, est_mb = _pick_format(info, mode, cap_h, can_merge)
-        try:
-            dur0 = float(info.get('duration') or 0)
-        except (ValueError, TypeError):
-            dur0 = 0
-        print(f"📦 formato escolhido: {desc} ~{est_mb:.1f}MB p/ modo={mode} | url={url}")
-
-        # Fail-fast ANTES de baixar.
-        if est_mb > MAX_UPLOAD_MB and not _fits_budget(est_mb, dur0, mode):
-            await edit_status(status_msg,
-                f"❌ Grande demais (~{est_mb:.0f}MB > {MAX_UPLOAD_MB}MB) mesmo comprimindo.")
-            stop_action()
-            return
+            # Fail-fast ANTES de baixar.
+            if est_mb > MAX_UPLOAD_MB and not _fits_budget(est_mb, dur0, mode):
+                await edit_status(status_msg,
+                    f"❌ Grande demais (~{est_mb:.0f}MB > {MAX_UPLOAD_MB}MB) mesmo comprimindo.")
+                stop_action()
+                return
 
         # FASE 2 — download único no formato já escolhido.
         ydl_opts = base_ydl_opts({
@@ -750,6 +761,9 @@ async def process_download(update, context, url, status_msg, mode, resolution, t
             'merge_output_format': 'mp4',
             'format': spec,
         })
+        if mode == 'audio':
+            # teto que aborta mix longo antes de desperdiçar banda (sem fase 1)
+            ydl_opts['max_filesize'] = 60 * 1024 * 1024
 
         if has_aria2c() and os.getenv("USE_ARIA2", "1") == "1":
             ydl_opts['external_downloader'] = 'aria2c'
@@ -758,6 +772,7 @@ async def process_download(update, context, url, status_msg, mode, resolution, t
             print("ℹ️ downloader nativo (USE_ARIA2=0 ou aria2c ausente).")
 
         downloaded = False
+        dl_info = None
         for attempt in (1, 2):
             try:
                 snapshot = dict(ydl_opts)
@@ -780,6 +795,10 @@ async def process_download(update, context, url, status_msg, mode, resolution, t
         if not downloaded:
             await _fail(last_err)
             return
+
+        if mode == 'audio' and info is None:
+            # fase única: metadados (título, capa, uploader) vêm do próprio download
+            info = _first_entry(dl_info)
 
         t_download = time.time() - t0 - t_extract
         print(f"⏱️ extração: {t_extract:.1f}s • download: {t_download:.1f}s • conversão: {t_conv:.1f}s | url={url}")

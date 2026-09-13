@@ -61,6 +61,7 @@ else
   grep -q '^DL_FRAGMENTS=' "$BOT_DIR/.env" || echo "DL_FRAGMENTS=8" >> "$BOT_DIR/.env"
   grep -q '^ARIA_SPLIT=' "$BOT_DIR/.env" || echo "ARIA_SPLIT=16" >> "$BOT_DIR/.env"
   grep -q '^BOT_TMPDIR=' "$BOT_DIR/.env" || echo "BOT_TMPDIR=/dev/shm/bot-tmp" >> "$BOT_DIR/.env"
+  grep -q '^USE_ARIA2=' "$BOT_DIR/.env" || echo "USE_ARIA2=0" >> "$BOT_DIR/.env"
   grep -q '^PYTHONDONTWRITEBYTECODE=' "$BOT_DIR/.env" || echo "PYTHONDONTWRITEBYTECODE=1" >> "$BOT_DIR/.env"
 fi
 
