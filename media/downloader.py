@@ -469,6 +469,7 @@ async def _marca_tempo(m, t0, t_dl):
         pass
 
 
+@functools.lru_cache(maxsize=8)
 def _tem_encoder(nome):
     try:
         r = subprocess.run(['ffmpeg', '-hide_banner', '-encoders'],
@@ -852,9 +853,15 @@ async def process_download(update, context, url, status_msg, mode, resolution, t
 
                 final_mp3 = os.path.join(tmpdir, f"{safe_file_name(title)[:80] or 'audio'}.mp3")
                 nth = str(min(12, os.cpu_count() or 8))
+                # libshine codifica MP3 ~3-5x mais rápido que o libmp3lame
+                # (single-thread); lame fica de fallback se o ffmpeg não tiver shine.
+                if _tem_encoder('libshine'):
+                    acodec = ['-c:a', 'libshine', '-b:a', '128k']
+                else:
+                    acodec = ['-c:a', 'libmp3lame', '-q:a', '4']
                 cmd = ['ffmpeg', '-y', '-threads', nth, '-i', temp_file]
                 if thumb_path: cmd.extend(['-i', thumb_path, '-map', '0:a', '-map', '1:v', '-disposition:v', 'attached_pic'])
-                cmd.extend(['-c:a', 'libmp3lame', '-q:a', '4', final_mp3])
+                cmd.extend(acodec + [final_mp3])
 
                 t0_conv = time.time()
                 try:
