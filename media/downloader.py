@@ -857,8 +857,10 @@ async def process_download(update, context, url, status_msg, mode, resolution, t
                 # (single-thread); lame fica de fallback se o ffmpeg não tiver shine.
                 if _tem_encoder('libshine'):
                     acodec = ['-c:a', 'libshine', '-b:a', '128k']
+                    codec_nome = 'shine'
                 else:
                     acodec = ['-c:a', 'libmp3lame', '-q:a', '4']
+                    codec_nome = 'lame'
                 cmd = ['ffmpeg', '-y', '-threads', nth, '-i', temp_file]
                 if thumb_path: cmd.extend(['-i', thumb_path, '-map', '0:a', '-map', '1:v', '-disposition:v', 'attached_pic'])
                 cmd.extend(acodec + [final_mp3])
@@ -871,7 +873,7 @@ async def process_download(update, context, url, status_msg, mode, resolution, t
                     print(f"ffmpeg falhou, enviando original: {e}")
                 finally:
                     t_conv = time.time() - t0_conv
-                    print(f"🎧 conversão mp3: {t_conv:.1f}s")
+                    print(f"🎧 conversão mp3 ({codec_nome}): {t_conv:.1f}s")
             else:
                 print("⚠️ ffmpeg não encontrado: enviando áudio sem converter para MP3.")
 
