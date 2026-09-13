@@ -247,7 +247,8 @@ def _busca(board, lado, travada, prof, alfa, beta, eu, nos):
 
 
 def _jogada_bot(g):
-    board, eu, adv = g['board'], 'b', 'w'
+    board = g['board']
+    eu = 'w' if g.get('w_id') == 0 else 'b'
     passos = _gen_passos(board, eu, g.get('travada'))
     d = g.get('diff', 'normal')
     if d == 'facil' or (d == 'normal' and random.random() < 0.35):
@@ -571,9 +572,6 @@ async def callback_damas(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         g['w_id'], g['b_id'] = g['b_id'], g['w_id']
         g['w_nome'], g['b_nome'] = g['b_nome'], g['w_nome']
-        if g.get('bot') and g['w_id'] == 0:
-            g['w_id'], g['b_id'] = g['b_id'], g['w_id']
-            g['w_nome'], g['b_nome'] = g['b_nome'], g['w_nome']
         g['board'] = _tabuleiro_novo()
         g['turn'] = 'w'
         g['sel'] = None
@@ -582,6 +580,11 @@ async def callback_damas(update: Update, context: ContextTypes.DEFAULT_TYPE):
         g['status'] = 'playing'
         g['resultado'] = ''
         g['criado_em'] = time.time()
+        bl0 = 'w' if g.get('w_id') == 0 else 'b'
+        while g.get('bot') and g['status'] == 'playing' and g['turn'] == bl0:
+            if not _gen_passos(g['board'], bl0, g.get('travada')):
+                break
+            _fazer_passo(g, await asyncio.to_thread(_jogada_bot, g))
         await query.edit_message_text(_texto(g), reply_markup=_teclado(g, tok), parse_mode='Markdown')
         await query.answer("Revanche! Cores trocadas.")
         return
@@ -621,8 +624,9 @@ async def callback_damas(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 if to == pos:
                     _fazer_passo(g, (g['sel'], to, cap))
                     g['sel'] = g.get('travada')
-                    while g['status'] == 'playing' and g.get('bot') and g['turn'] == 'b':
-                        if not _gen_passos(g['board'], 'b', g.get('travada')):
+                    bl = 'w' if g.get('w_id') == 0 else 'b'
+                    while g['status'] == 'playing' and g.get('bot') and g['turn'] == bl:
+                        if not _gen_passos(g['board'], bl, g.get('travada')):
                             break
                         _fazer_passo(g, await asyncio.to_thread(_jogada_bot, g))
                         g['sel'] = None

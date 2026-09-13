@@ -102,7 +102,7 @@ def main():
 
     print(f"🍪 cookies: {cookies_status()} [{find_cookies()}]")
     print(f"⚙️ workers: {N_DL_WORKERS} downloads simultâneos, {MAX_WORKERS} threads")
-    print(f"📱 perfil: Oracle Ampere ARM (4 downloads, {MAX_WORKERS} threads, tmpfs na RAM)")
+    print(f"📱 perfil: Oracle Ampere ARM ({N_DL_WORKERS} downloads, {MAX_WORKERS} threads, tmpfs na RAM)")
     if YOUTUBE_API_KEY:
         print(f"🔑 YouTube API: configurada ({len(YOUTUBE_API_KEY)} chars) — busca reserva ativa")
     else:

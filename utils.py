@@ -199,9 +199,9 @@ def _curto(cpu_model):
 
 
 async def cmd_speed(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not _dono(update.effective_user.id):
+    if not update.effective_user or not _dono(update.effective_user.id):
         return
-    status = await update.message.reply_text("📏 Medindo (4 fluxos)...")
+    status = await update.message.reply_text("📏 Medindo (6 fluxos)...")
     try:
         import time as _t
         import asyncio as _aio
@@ -233,7 +233,7 @@ async def cmd_speed(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_specs(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not _dono(update.effective_user.id):
+    if not update.effective_user or not _dono(update.effective_user.id):
         return
     try:
         import shutil

@@ -16,13 +16,22 @@ from dotenv import load_dotenv
 from media.downloader import (
     base_ydl_opts, md_esc, edit_status, user_flood_map,
     download_queue, active_downloads, cancel_tokens,
-    FLOOD_THRESHOLD, MAX_BURST, pool_busca, USE_LOCAL_API, txt,
+    FLOOD_THRESHOLD, MAX_BURST, pool_busca, txt,
     send_with_retry,
 )
 from media.fastpath import get_cached_kind
 
-load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"), override=True)
+load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".env"), override=True)
 YOUTUBE_API_KEY = (os.getenv("YOUTUBE_API_KEY") or "").strip().strip("'\"")
+
+_SEARCH_TTL = 1800  # sessão de busca expira em 30min
+
+
+def _sweep_searches(user_data):
+    agora = time.time()
+    for k in [k for k, v in user_data.items()
+              if k.startswith('search_') and agora - v.get('ts', agora) > _SEARCH_TTL]:
+        user_data.pop(k, None)
 
 
 async def yt_search_ydl(target):
@@ -43,7 +52,7 @@ async def yt_search_ydl(target):
         return await loop.run_in_executor(pool_busca, _search, opts_nocookies)
 
 
-async def yt_search_api(query, max_results=10):
+async def yt_search_api(query, max_results=20):
     params = {
         'part': 'snippet', 'type': 'video',
         'maxResults': max_results, 'q': query, 'key': YOUTUBE_API_KEY,
@@ -87,6 +96,8 @@ async def api_selftest():
 
 
 async def cmd_yt(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.effective_user:
+        return  # post de canal vinculado: sem usuário
     user_id = update.effective_user.id
     now = time.time()
 
@@ -130,10 +141,10 @@ async def cmd_yt(update: Update, context: ContextTypes.DEFAULT_TYPE):
                             cand = await yt_search_api(q)
                         except Exception as e_api:
                             print(f"Data API falhou ({str(e_api)[:150]}), caindo p/ yt-dlp...")
-                            info = await yt_search_ydl(f"ytsearch10:{q}")
+                            info = await yt_search_ydl(f"ytsearch20:{q}")
                             cand = info.get('entries', [])
                     else:
-                        info = await yt_search_ydl(f"ytsearch10:{q}")
+                        info = await yt_search_ydl(f"ytsearch20:{q}")
                         cand = info.get('entries', [])
                     cand = [r for r in cand if r and r.get('id')]
                     if cand:
@@ -165,7 +176,8 @@ async def cmd_yt(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
 
         sid = str(uuid.uuid4())[:8]
-        context.user_data[f'search_{sid}'] = {'results': results, 'owner': user_id}
+        _sweep_searches(context.user_data)
+        context.user_data[f'search_{sid}'] = {'results': results, 'owner': user_id, 'ts': time.time()}
 
         await status.delete()
         item = results[0]
@@ -200,7 +212,7 @@ async def cmd_yt(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 except Exception:
                     pass
 
-        if "sign in" in low or "bot" in low or "cookies" in low or "login" in low:
+        if "sign in" in low or re.search(r"\bbot\b", low) or "cookies" in low or "login" in low:
             await _responder_erro(
                 "❌ YouTube bloqueou a busca (anti-bot).\n\n"
                 "🍪 **Solução:** coloque um `cookies.txt` na pasta do bot:\n"
@@ -260,7 +272,7 @@ async def youtube_button_handler(update: Update, context: ContextTypes.DEFAULT_T
         tup = entry['job']
         try:
             download_queue._queue.remove(tup)
-            active_downloads.discard(tup[2])
+            active_downloads.discard((tup[2], tup[4]))
             await edit_status(tup[3], "❌ Download cancelado por você.")
             await query.answer("Download cancelado.")
         except ValueError:
@@ -272,6 +284,9 @@ async def youtube_button_handler(update: Update, context: ContextTypes.DEFAULT_T
 
     sid = data[2] if len(data) > 2 else None
     session = context.user_data.get(f'search_{sid}') if sid else None
+    if session and time.time() - session.get('ts', 0) > _SEARCH_TTL:
+        context.user_data.pop(f'search_{sid}', None)
+        session = None
 
     if not session or query.from_user.id != session['owner']:
         await query.answer("❌ Acesso negado ou busca expirada. Faça um /yt novo.", show_alert=True)
@@ -328,19 +343,18 @@ async def youtube_button_handler(update: Update, context: ContextTypes.DEFAULT_T
             await query.edit_message_reply_markup(get_slide_keyboard(index, len(results), sid, "video_res"))
 
         elif action in ['dl_a', 'dl_v']:
-            if url in active_downloads:
-                await query.answer("Este vídeo já está sendo processado.", show_alert=True)
-                return
             mode = 'audio' if action == 'dl_a' else 'video'
-            kind = 'audio' if mode == 'audio' else 'video'
+            if (url, mode) in active_downloads:
+                await query.answer("Este item já está sendo processado neste formato.", show_alert=True)
+                return
             res = data[3] if len(data) > 3 else "720"
             chat_id = update.effective_chat.id
 
             # cache file_id: reenvio instantâneo
-            fid = get_cached_kind(url, kind)
+            fid = get_cached_kind(url, mode)
             if fid:
                 try:
-                    if kind == 'audio':
+                    if mode == 'audio':
                         await send_with_retry(
                             lambda: query.message.reply_audio(audio=fid),
                             chat_id, "reenvio áudio")
@@ -355,7 +369,7 @@ async def youtube_button_handler(update: Update, context: ContextTypes.DEFAULT_T
                     pass  # file_id morto — segue p/ download
 
             # fail-fast de tamanho é dentro do worker (antes de baixar)
-            active_downloads.add(url)
+            active_downloads.add((url, mode))
             try:
                 await query.edit_message_caption("⚡ Na fila! Aguarde o download. 🙏")
             except Exception:

@@ -1,6 +1,6 @@
 """Consulta de celulares no GSMArena.
 
-Uso: /gsm <nome> — ex. /gsm s23 ultra
+Uso: !d <nome> — ex. !d s23 ultra (atalho de texto, sem comando /).
 Scrape de https://m.gsmarena.com.
 """
 import html
@@ -140,9 +140,11 @@ def _keyboard(results, owner, sid, page):
     page = min(max(1, page), pages)
     chunk = results[(page - 1) * PER_PAGE:page * PER_PAGE]
     rows, row = [], []
-    for d in chunk:
+    # callback leva o ÍNDICE (curto), não o slug (callback_data limita a 64 bytes)
+    for i, d in enumerate(chunk):
+        idx = (page - 1) * PER_PAGE + i
         row.append(InlineKeyboardButton(d["name"][:30],
-                                       callback_data=f"gsm_d|{d['id']}|{owner}|{sid}"))
+                                       callback_data=f"gsm_d|{idx}|{owner}|{sid}"))
         if len(row) == 2:
             rows.append(row)
             row = []
@@ -161,11 +163,11 @@ def _keyboard(results, owner, sid, page):
 
 
 async def cmd_gsm(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if context.args:
-        query = " ".join(context.args)
-    else:  # atalho "!d <modelo>"
-        m = re.match(r"^!d\s+(.+)$", (update.message.text or "").strip(), re.S)
-        query = m.group(1).strip() if m else ""
+    if not update.message or not update.effective_user:
+        return
+    # Só o atalho "!d <modelo>" (não há comando /gsm).
+    m = re.match(r"^!d\s+(.+)$", (update.message.text or "").strip(), re.S)
+    query = m.group(1).strip() if m else ""
     if not query:
         await update.message.reply_text("💡 Use: `!d s23 ultra`")
         return
@@ -226,7 +228,7 @@ async def gsm_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     entry = _searches.get(sid)
     if not entry:
-        await query.answer("❌ Busca expirada (15min). Faz um /gsm novo.", show_alert=True)
+        await query.answer("❌ Busca expirada (15min). Manda um !d novo.", show_alert=True)
         return
     if action == "gsm_p":
         try:
@@ -242,7 +244,13 @@ async def gsm_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif action == "gsm_d":
         _searches.pop(sid, None)
         try:
-            dev = await fetch_device(arg)
+            idx = int(arg)
+            dev_id = entry["results"][idx]["id"]
+        except (ValueError, TypeError, IndexError, KeyError):
+            await query.answer("❌ Opção expirada. Manda um !d novo.", show_alert=True)
+            return
+        try:
+            dev = await fetch_device(dev_id)
             await query.edit_message_text(format_specs(dev), parse_mode='HTML')
         except Exception as e:
             await query.answer(f"Erro: {str(e)[:100]}", show_alert=True)

@@ -7,7 +7,7 @@ donos_lobby = {}
 
 
 async def cmd_jogar(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not update.message:
+    if not update.message or not update.effective_user:
         return
     m = await update.message.reply_text(
         texto_lobby(),

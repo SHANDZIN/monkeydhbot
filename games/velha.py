@@ -116,7 +116,9 @@ def _minimax(board, is_max, me, opp):
 
 
 def _bot_move(g):
-    board, me, opp = g['board'], 'O', 'X'
+    board = g['board']
+    me = 'X' if g.get('x_id') == BOT_ID else 'O'
+    opp = 'O' if me == 'X' else 'X'
     livres = [i for i, x in enumerate(board) if x == ' ']
     d = g.get('diff', 'normal')
     if d == 'facil' or (d == 'normal' and random.random() < 0.35):
@@ -372,15 +374,15 @@ async def callback_velha(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         g['x_id'], g['o_id'] = g['o_id'], g['x_id']
         g['x_nome'], g['o_nome'] = g['o_nome'], g['x_nome']
-        if g.get('bot'):
-            if g['x_id'] == BOT_ID:
-                g['x_id'], g['o_id'] = g['o_id'], g['x_id']
-                g['x_nome'], g['o_nome'] = g['o_nome'], g['x_nome']
         g['board'] = [' '] * 9
         g['turn'] = 'X'
         g['status'] = 'playing'
         g['resultado'] = ''
         g['criado_em'] = time.time()
+        bl0 = 'X' if g.get('x_id') == BOT_ID else 'O'
+        if g.get('bot') and bl0 == 'X':
+            g['board'][_bot_move(g)] = 'X'
+            _apos_jogada(g)
         await query.edit_message_text(_texto(g), reply_markup=_teclado(g, tok), parse_mode='Markdown')
         await query.answer("Revanche!")
         return
@@ -416,8 +418,9 @@ async def callback_velha(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         g['board'][pos] = g['turn']
         _apos_jogada(g)
-        if g['status'] == 'playing' and g.get('bot') and g['turn'] == 'O':
-            g['board'][_bot_move(g)] = 'O'
+        bl = 'X' if g.get('x_id') == BOT_ID else 'O'
+        if g['status'] == 'playing' and g.get('bot') and g['turn'] == bl:
+            g['board'][_bot_move(g)] = bl
             _apos_jogada(g)
 
         await query.edit_message_text(_texto(g), reply_markup=_teclado(g, tok), parse_mode='Markdown')

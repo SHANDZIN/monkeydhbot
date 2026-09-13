@@ -290,6 +290,8 @@ def _jogo_da_mensagem(mid):
 
 async def callback_forca(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
+    if not query or not query.data:
+        return
     user_id = query.from_user.id
     data = query.data
     aparar_forca()
@@ -365,7 +367,7 @@ async def callback_forca(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.answer()
             return
         if data == 'f_pback':
-            if key:
+            if key and key not in menus_forca:
                 menus_forca[key] = {'owner': user_id}
             await query.edit_message_text(
                 _texto_menu_forca(_safe_nome(query.from_user.first_name)),
@@ -433,6 +435,8 @@ async def callback_forca(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if data == "desistir":
         res = jogo.desistir()
         jogo.finished_at = time.time()
+        if jogo.modo == 'versus':
+            _reg_f(user_id, _safe_nome(query.from_user.first_name), 'd')
         await query.edit_message_text(res, reply_markup=teclado_repetir, parse_mode="Markdown")
 
     elif data == "dica":

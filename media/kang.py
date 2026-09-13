@@ -520,6 +520,8 @@ async def cmd_kang(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     reply = msg.reply_to_message
     user = msg.from_user
+    if not user:
+        return
     if not _clean_username(getattr(user, "username", None)):
         await msg.reply_text(
             "❌ Você precisa ter um @username no Telegram para usar /kang.\n"
@@ -591,7 +593,8 @@ async def cmd_kang(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     await status.edit_text("❌ Vídeo não coube em 256KB nem no menor perfil.")
                     return
 
-                data = open(out, "rb").read()
+                with open(out, "rb") as f:
+                    data = f.read()
 
             filename = "sticker.webm"
             emoji = "😂"
@@ -619,7 +622,8 @@ async def cmd_kang(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     except ValueError:
                         await status.edit_text("❌ Vídeo não coube em 256KB nem no menor perfil.")
                         return
-                    data = open(out, "rb").read()
+                    with open(out, "rb") as f:
+                        data = f.read()
                 filename = "sticker.webm"
                 emoji = "😂"
             else:

@@ -1,11 +1,11 @@
-"""Fast path inspirado no bot Go (reference/): evita baixar com yt-dlp.
+"""Fast path: evita baixar com yt-dlp.
 
 Estratégia, nesta ordem:
-1. cache persistente url -> file_id (igual ao media-cache do Go, 48h).
-   Segundo envio do mesmo link vira instantâneo, sem download.
+1. cache persistente url -> file_id (48h). Segundo envio do mesmo link
+   vira instantâneo, sem download.
 2. URL direta de CDN passada ao Telegram (send_video(video=url)).
    O servidor do Telegram baixa do CDN — o bot não gasta banda/CPU.
-   - TikTok: API pública TikWM (mesma ideia do tiktok.go do Go).
+   - TikTok: API pública TikWM.
    - Demais: yt-dlp com download=False só para extrair a URL direta.
 3. Fallback: retorna False e o caller usa a fila lenta (yt-dlp download).
 """
@@ -13,6 +13,7 @@ import asyncio
 import os
 import sqlite3
 import time
+from urllib.parse import urlparse
 
 import httpx
 import yt_dlp
@@ -77,71 +78,9 @@ def get_cached_kind(url, kind):
     return None
 
 
-def _precheck_sync(url, res, max_mb, cookiefile=None):
-    """Estima se o vídeo cabe (direto ou via compressão). (ok, size_mb)."""
-    opts = {
-        "quiet": True,
-        "no_warnings": True,
-        "noplaylist": True,
-        "socket_timeout": 10,
-        "nocheckcertificate": True,
-        "geo_bypass": True,
-        "user_agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-            "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-        ),
-    }
-    if cookiefile and os.path.exists(cookiefile):
-        opts["cookiefile"] = cookiefile
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(url, download=False)
-    if not info:
-        return True, 0.0
-    try:
-        res_int = int(res or 720)
-    except (ValueError, TypeError):
-        res_int = 720
-    best_mb, best_h = 0.0, 0
-    for f in info.get("formats") or []:
-        if f.get("vcodec") in (None, "none"):
-            continue
-        h = f.get("height") or 0
-        if h > res_int:
-            continue
-        sz = f.get("filesize") or f.get("filesize_approx") or 0
-        # prefere progressivo com áudio (igual ao worker)
-        bonus = 1.15 if f.get("acodec") not in (None, "none") else 1.0
-        mb = sz / (1024 * 1024) * bonus
-        if h >= best_h and mb > best_mb:
-            best_mb, best_h = mb, h
-    if best_mb <= max_mb:
-        return True, best_mb
-    # maior que o limite: só passa se a compressão aceitar
-    try:
-        dur = float(info.get("duration") or 0)
-    except (ValueError, TypeError):
-        dur = 0
-    if dur > 0 and int((max_mb - 3) * 8192 / dur - 128) >= 900:
-        return True, best_mb
-    return False, best_mb
-
-
-async def precheck_video(url, res, max_mb, cookiefile=None):
-    """Fail-open: se não der p/ estimar, deixa enfileirar."""
-    loop = asyncio.get_running_loop()
-    try:
-        return await asyncio.wait_for(
-            loop.run_in_executor(None, _precheck_sync, url, res, max_mb, cookiefile),
-            timeout=20,
-        )
-    except Exception:
-        return True, 0.0
-
-
 async def _tikwm_play(url):
     """Retorna mp4 direto via TikWM (rápido, sem yt-dlp)."""
     try:
-        # timeout com folga p/ wifi instável
         async with httpx.AsyncClient(timeout=20) as client:
             r = await client.post(
                 "https://tikwm.com/api/", data={"url": url}
@@ -230,7 +169,11 @@ def _extract_direct_sync(url, cookiefile=None):
 
 
 async def get_direct_url(url, cookiefile=None):
-    if "tiktok.com" in url or "vt.tiktok" in url or "vm.tiktok" in url:
+    try:
+        host = (urlparse(url).hostname or '').lower()
+    except Exception:
+        host = ''
+    if host == 'tiktok.com' or host.endswith('.tiktok.com'):
         play = await _tikwm_play(url)
         if play:
             return play
@@ -254,6 +197,8 @@ async def try_fast_send(msg, url):
         try:
             if kind == "photo":
                 await msg.reply_photo(photo=file_id)
+            elif kind == "audio":
+                await msg.reply_audio(audio=file_id)
             else:
                 await msg.reply_video(video=file_id, supports_streaming=True)
             return True

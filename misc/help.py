@@ -1,4 +1,4 @@
-"""Menu /help com botões por comando (espelha a aba Comandos do README)."""
+"""Menu /help com botões por comando."""
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
 
@@ -56,6 +56,8 @@ def _back():
 
 
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.message or not update.effective_user:
+        return
     m = await update.message.reply_text(
         "🐒 <b>Ajuda</b> — toque em um comando para ver como usar:" + FOOTER,
         parse_mode='HTML', reply_markup=_menu())

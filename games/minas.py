@@ -97,7 +97,7 @@ def _texto_placar():
     return "\n".join(linhas)
 
 
-def segs_fmt(s):
+def _segs_fmt(s):
     return f"{s // 60}:{s % 60:02d}" if s >= 60 else f"{s}s"
 
 

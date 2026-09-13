@@ -5,6 +5,7 @@ import time
 import shutil
 import asyncio
 import functools
+import http.cookiejar
 import httpx
 import tempfile
 import yt_dlp
@@ -188,7 +189,7 @@ async def cookies_doc_handler(update, context):
         owner = int(os.getenv("OWNER_ID") or os.getenv("ADMIN_ID") or 0)
     except (ValueError, TypeError):
         owner = 0
-    if not owner or update.effective_user.id != owner:
+    if not update.effective_user or not owner or update.effective_user.id != owner:
         await msg.reply_text("🔒 Somente o dono pode atualizar o cookies.txt (OWNER_ID no .env).")
         return
     doc = msg.document
@@ -203,13 +204,11 @@ async def cookies_doc_handler(update, context):
             await status.edit_text("❌ Grande demais para cookies.txt.")
             return
 
-        import http.cookiejar as cookiejar
-        import tempfile as _tf
-        with _tf.NamedTemporaryFile(delete=False, suffix=".txt") as tf:
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".txt") as tf:
             tf.write(raw)
             tmpp = tf.name
         try:
-            jar = cookiejar.MozillaCookieJar(tmpp)
+            jar = http.cookiejar.MozillaCookieJar(tmpp)
             jar.load(ignore_discard=True, ignore_expires=True)
             all_c = list(jar)
         finally:
@@ -248,7 +247,7 @@ async def cookies_doc_handler(update, context):
 
 
 def truncate_caption(text, limit=1024):
-    """Corta legenda no limite do Telegram sem quebrar palavra."""
+    """Corta legenda no limite do Telegram."""
     if not text or len(text) <= limit:
         return text or ""
     cut = (text[:limit - 3] + "...")
@@ -256,7 +255,7 @@ def truncate_caption(text, limit=1024):
 
 
 def resize_thumb_file(path, max_side=320, max_kb=190):
-    """Redimensiona thumb p/ spec do Telegram (JPEG ≤320px). Retorna path ou None."""
+    """Redimensiona thumb p/ spec do Telegram (JPEG ≤320px). Em falha, mantém o original."""
     try:
         from PIL import Image
         img = Image.open(path)
@@ -300,8 +299,7 @@ def cookies_status() -> str:
     if key in _cookies_cache:
         return _cookies_cache[key]
     try:
-        import http.cookiejar as cookiejar
-        jar = cookiejar.MozillaCookieJar(found)
+        jar = http.cookiejar.MozillaCookieJar(found)
         jar.load(ignore_discard=True, ignore_expires=True)
         all_c = list(jar)
         yt = sum(1 for c in all_c if 'youtube' in (c.domain or ''))
@@ -381,19 +379,6 @@ def md_esc(t):
 
 def txt(t):
     return html.unescape(t or '')
-
-
-def probe_dims(path):
-    try:
-        r = subprocess.run(
-            ['ffprobe', '-v', 'error', '-select_streams', 'v:0',
-             '-show_entries', 'stream=width,height', '-of', 'csv=p=0', path],
-            capture_output=True, text=True, timeout=30,
-        )
-        w, h = r.stdout.strip().split(',')[:2]
-        return int(w), int(h)
-    except Exception:
-        return 0, 0
 
 
 class DownloadProgressBar:
@@ -527,31 +512,13 @@ def _fmt_mb(f):
         return 0.0
 
 
-def _pick_format(info, mode, cap_h, can_merge):
-    """Escolhe o formato UMA vez a partir da lista (sem baixar).
+def _pick_format(info, cap_h, can_merge):
+    """Escolhe o formato de VÍDEO uma vez a partir da lista (sem baixar).
 
     Retorna (format_spec, descricao, est_mb). Nunca retorna DASH só-vídeo
     (vídeo mudo): sem progressivo com áudio, vai de merge bv+ba.
     """
     fmts = info.get('formats') or []
-
-    if mode == 'audio':
-        # Só faixa de ÁUDIO real (exclui storyboard mhtml, que não tem som).
-        cands = [f for f in fmts
-                 if (f.get('vcodec') or 'none') == 'none'
-                 and (f.get('acodec') or 'none') != 'none'
-                 and (f.get('url') or '').startswith('http')
-                 and (f.get('ext') or '') in ('m4a', 'webm', 'mp3', 'opus',
-                                              'ogg', 'm4b', 'aac')]
-        best = None
-        for f in cands:
-            score = (f.get('ext') == 'm4a', f.get('abr') or 0)
-            if best is None or score > best[0]:
-                best = (score, f)
-        if best:
-            f = best[1]
-            return f.get('format_id'), f"áudio {f.get('ext')}", _fmt_mb(f)
-        return 'bestaudio[ext=m4a]/bestaudio/best', 'áudio (fallback)', 0.0
 
     def _ok(f, need_audio):
         if (f.get('vcodec') or 'none') == 'none':
@@ -640,7 +607,7 @@ async def download_worker():
         except Exception as e:
             print(f"Erro Worker YouTube: {e}")
         finally:
-            active_downloads.discard(data[2])
+            active_downloads.discard((data[2], data[4]))
             for t, e in list(cancel_tokens.items()):
                 try:
                     if e['job'][2] == data[2]:
@@ -667,22 +634,19 @@ async def process_download(update, context, url, status_msg, mode, resolution, t
             "upload_video" if mode == "video" else "upload_document")
 
         can_merge = has_ffmpeg()
-        if mode == 'audio':
-            want_h, cap_h = 0, 0
-        elif 'youtube.com' not in url and 'youtu.be' not in url:
-            want_h, cap_h = 0, 0
+        if mode == 'audio' or ('youtube.com' not in url and 'youtu.be' not in url):
+            cap_h = 0
         else:
             try:
-                res_int = int(resolution) if resolution else 720
+                cap_h = int(resolution) if resolution else 720
             except (ValueError, TypeError):
-                res_int = 720
-            want_h, cap_h = res_int, res_int
-        no_ffmpeg_video = (not can_merge) and mode == 'video'
+                cap_h = 720
 
         async def _fail(last_err):
             msg = "❌ Falha no download."
             low = (last_err or "").lower()
-            if "sign in" in low or "bot" in low or "login" in low or "cookies" in low:
+            # \bbot\b (não substring): evita falso positivo em palavras como "both".
+            if "sign in" in low or re.search(r"\bbot\b", low) or "login" in low or "cookies" in low:
                 msg += "\n\n🍪 YouTube pediu login. Crie/atualize o arquivo `cookies.txt` (exporte do navegador logado) e tente de novo."
             elif "signature" in low or "challenge" in low or "reload" in low or "javascript" in low or "ejs" in low:
                 msg += ("\nFalta o motor JavaScript do yt-dlp (challenge EJS do YouTube)."
@@ -690,7 +654,7 @@ async def process_download(update, context, url, status_msg, mode, resolution, t
             elif "private" in low or "unavailable" in low or "not available" in low:
                 msg += "\nVídeo privado/indisponível ou sem formato liberado sem login. Teste com `cookies.txt`."
             elif "max-filesize" in low or "larger than" in low:
-                msg += "\nÁudio grande demais (mix/show longo >60MB). Tente um vídeo mais curto."
+                msg += f"\nÁudio grande demais (>{MAX_UPLOAD_MB - 5}MB). Tente um vídeo mais curto."
             elif last_err:
                 msg += f"\n`{last_err[:200]}`"
             try:
@@ -741,7 +705,7 @@ async def process_download(update, context, url, status_msg, mode, resolution, t
                 print(f"🔎 formatos: {len(_fmts)} total, {_n_url} com URL, {_n_aud} faixas áudio | url={url}")
             except Exception:
                 pass
-            spec, desc, est_mb = _pick_format(info, mode, cap_h, can_merge)
+            spec, desc, est_mb = _pick_format(info, cap_h, can_merge)
             try:
                 dur0 = float(info.get('duration') or 0)
             except (ValueError, TypeError):
@@ -763,8 +727,9 @@ async def process_download(update, context, url, status_msg, mode, resolution, t
             'format': spec,
         })
         if mode == 'audio':
-            # teto que aborta mix longo antes de desperdiçar banda (sem fase 1)
-            ydl_opts['max_filesize'] = 60 * 1024 * 1024
+            # teto que aborta mix longo antes de desperdiçar banda (sem fase 1);
+            # acompanha o limite (48MB normal, ~1900MB no LOCAL_API)
+            ydl_opts['max_filesize'] = (MAX_UPLOAD_MB - 5) * 1024 * 1024
 
         if has_aria2c() and os.getenv("USE_ARIA2", "1") == "1":
             ydl_opts['external_downloader'] = 'aria2c'
@@ -834,8 +799,6 @@ async def process_download(update, context, url, status_msg, mode, resolution, t
 
         final_path = temp_file
         thumb_path = None
-
-        real_w, real_h = (0, 0)
 
         if mode == 'audio':
             if has_ffmpeg():
@@ -907,47 +870,49 @@ async def process_download(update, context, url, status_msg, mode, resolution, t
             resize_thumb_file(thumb_path)
         try:
             from telegram import InputFile
+            from contextlib import ExitStack
 
             if mode == 'audio':
-                with open(final_path, "rb") as f:
-                    data = f.read()
-                thumb_data = None
-                if thumb_path and os.path.exists(thumb_path):
-                    try:
-                        with open(thumb_path, "rb") as tf:
-                            thumb_data = tf.read()
-                    except Exception:
-                        thumb_data = None
+                has_thumb = bool(thumb_path and os.path.exists(thumb_path))
 
-                def _send_audio():
-                    # objetos novos a cada tentativa (retry consome o stream)
-                    audio_in = InputFile(data, filename=os.path.basename(final_path))
-                    th_in = InputFile(thumb_data, filename="thumb.jpg") if thumb_data else None
-                    return context.bot.send_audio(
-                        chat_id=chat_id, audio=audio_in, title=title[:100],
-                        performer=(info.get("uploader") if info else None),
-                        thumbnail=th_in,
-                        caption=base,
-                        parse_mode='Markdown',
-                        write_timeout=300, read_timeout=300,
-                    )
+                async def _send_audio():
+                    # stream do disco a cada tentativa: retry consome o stream, e
+                    # o arquivo (até ~1900MB no LOCAL_API) nunca vai inteiro p/ RAM
+                    with ExitStack() as st:
+                        f = st.enter_context(open(final_path, "rb"))
+                        audio_in = InputFile(f, filename=os.path.basename(final_path))
+                        th_in = None
+                        if has_thumb:
+                            try:
+                                tf = st.enter_context(open(thumb_path, "rb"))
+                                th_in = InputFile(tf, filename="thumb.jpg")
+                            except Exception:
+                                th_in = None
+                        return await context.bot.send_audio(
+                            chat_id=chat_id, audio=audio_in, title=title[:100],
+                            performer=(info.get("uploader") if info else None),
+                            thumbnail=th_in,
+                            caption=base,
+                            parse_mode='Markdown',
+                            write_timeout=300, read_timeout=300,
+                        )
 
                 m = await send_with_retry(_send_audio, chat_id, "envio áudio")
                 await _marca_tempo(m, t0, t_dl)
             else:
-                print(f"📤 enviando: {os.path.getsize(final_path)/(1024*1024):.2f}MB (real {real_w}x{real_h})")
-                with open(final_path, "rb") as f:
-                    data = f.read()
+                print(f"📤 enviando: {os.path.getsize(final_path)/(1024*1024):.2f}MB")
 
-                def _send_video():
-                    return context.bot.send_video(
-                        chat_id=chat_id, video=data,
-                        filename=f"{safe_file_name(title)[:80] or 'video'}.mp4",
-                        caption=base,
-                        supports_streaming=True,
-                        parse_mode='Markdown',
-                        write_timeout=600, read_timeout=600,
-                    )
+                async def _send_video():
+                    with open(final_path, "rb") as f:
+                        video_in = InputFile(
+                            f, filename=f"{safe_file_name(title)[:80] or 'video'}.mp4")
+                        return await context.bot.send_video(
+                            chat_id=chat_id, video=video_in,
+                            caption=base,
+                            supports_streaming=True,
+                            parse_mode='Markdown',
+                            write_timeout=600, read_timeout=600,
+                        )
 
                 m = await send_with_retry(_send_video, chat_id, "envio vídeo")
                 await _marca_tempo(m, t0, t_dl)

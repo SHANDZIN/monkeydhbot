@@ -126,7 +126,7 @@ _DESTINOS_DB = {
 
 async def cmd_restaurar(update: Update, context: ContextTypes.DEFAULT_TYPE):
     owner = owner_id()
-    if not owner or update.effective_user.id != owner:
+    if not update.effective_user or not owner or update.effective_user.id != owner:
         await update.message.reply_text("🔒 Somente o dono.")
         return
     msg = update.message
@@ -213,11 +213,11 @@ async def _exec_backup(bot, dest):
 async def cmd_backup(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Manda os .db do bot como documentos (backup anti-desastre).
 
-    Só no privado — ou p/ OWNER_ID no .env. Fora disso, recusa (vazaria dados).
+    Só para o dono. Fora disso, recusa (vazaria dados).
     """
     msg = update.message
     chat = update.effective_chat
-    uid = update.effective_user.id
+    uid = update.effective_user.id if update.effective_user else 0
     owner = owner_id()
     if not owner or uid != owner:
         await msg.reply_text("🔒 `/backup` somente para o dono (OWNER_ID no .env).")
@@ -236,7 +236,7 @@ async def cmd_backup(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def cmd_restart(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Reinicia o bot (dono). Uso: /atualizar ou git pull + /reiniciar no Telegram."""
     owner = owner_id()
-    if not owner or update.effective_user.id != owner:
+    if not update.effective_user or not owner or update.effective_user.id != owner:
         await update.message.reply_text("🔒 Somente o dono.")
         return
     m = await update.message.reply_text("🔄 Reiniciando...")
@@ -278,7 +278,7 @@ async def cmd_atualizar(update: Update, context: ContextTypes.DEFAULT_TYPE):
     não-interativa: chave SSH deploy (recomendado, ver oracle/git-ssh.sh)
     ou credencial salva. Funciona sob systemd (execv mantém o mesmo PID)."""
     owner = owner_id()
-    if not owner or update.effective_user.id != owner:
+    if not update.effective_user or not owner or update.effective_user.id != owner:
         await update.message.reply_text("🔒 Somente o dono.")
         return
     status = await update.message.reply_text("⬇️ Baixando atualização...")
