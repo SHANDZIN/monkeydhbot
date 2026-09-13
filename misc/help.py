@@ -11,8 +11,8 @@ TOPICS = {
         "• Pode passar emoji: <code>/kang 🔥</code>\n"
         "• É preciso ter iniciado o bot no privado com /start (exigência do Telegram)\n"
         "• Vídeo vira sticker animado (até 256KB)\n"
-        "• Com 1 pack salva direto; com vários, escolha nos botões (⭐ = sempre usar este)\n"
-        "• <b>/pack</b> gerencia seus packs (ver, padrão, esquecer)\n"
+        "• Sempre pergunta em qual pack salvar (animado ou não).\n\n"
+        "• Passe o pack na hora: <code>/kang a_meupack_by_bot</code>\n"
         "• Gerenciar/apagar packs é no @Stickers oficial")),
     "jogar": ("Games", (
         "<b>/jogar</b> — lobby de jogos no grupo.\n\n"

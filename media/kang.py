@@ -162,6 +162,79 @@ def _clean_username(username=None):
     return u
 
 
+def _extrair_pack_nome(texto):
+    """Extrai nome de pack de um argumento: link t.me/addstickers/NOME ou
+    nome direto (só vale se parecer pack: contém _by_, p/ não comer emoji)."""
+    t = (texto or "").strip()
+    m = re.search(r'(?:t\.me/addstickers/|addstickers/)([A-Za-z0-9_]{1,64})', t)
+    if m:
+        return m.group(1)
+    if re.fullmatch(r'[A-Za-z0-9_]{1,64}', t) and '_by_' in t.lower():
+        return t
+    return None
+
+
+def _texto_menu_kang(pack_type):
+    tipo = "animado" if pack_type == "video" else "estático"
+    return f"📦 Salvar sticker <b>{tipo}</b> onde?"
+
+
+def _menu_kang(usable, me_un):
+    """Menu de escolha (sempre exibido). usable=[(nome, qtd)]."""
+    rows = []
+    for i, (nm, qtd) in enumerate(usable[:10]):
+        label = nm
+        suf = "_by_" + (me_un or "")
+        if suf.lower() != "_by_" and label.lower().endswith(suf.lower()):
+            label = label[: -len(suf)]
+        rows.append([InlineKeyboardButton(
+            f"📦 {label} ({qtd}/120)", callback_data=f"kg_{i}")])
+    rows.append([InlineKeyboardButton("🔗 Outro pack (nome/link)", callback_data="kg_link")])
+    rows.append([InlineKeyboardButton("✨ Novo pack", callback_data="kg_new")])
+    rows.append([InlineKeyboardButton("⚙️ Gerenciar no @Stickers",
+                                      url="https://t.me/stickers")])
+    rows.append([InlineKeyboardButton("❌ Cancelar", callback_data="kg_x")])
+    return InlineKeyboardMarkup(rows)
+
+
+async def _add_direto(bot, user, pack_type, emoji, mk, nome):
+    """Salva DIRETAMENTE no pack nomeado (vindo de /kang NOME).
+    Retorna (True, nome) ou (False, msg_erro_html)."""
+    try:
+        s = await bot.get_sticker_set(nome)
+    except Exception:
+        return False, f"❌ Não achei o pack <code>{nome}</code>."
+    sts = getattr(s, "stickers", None) or []
+    if len(sts) >= 120:
+        return False, f"❌ O pack <code>{nome}</code> está cheio (120/120)."
+    if not _set_matches_type(s, pack_type):
+        outro = "estático" if pack_type == "video" else "animado"
+        return False, (f"❌ O pack <code>{nome}</code> é de outro tipo "
+                       f"(aqui vale {outro}).")
+
+    async def _add1(emo):
+        await bot.add_sticker_to_set(
+            user_id=user.id, name=nome, sticker=mk(emo))
+
+    try:
+        try:
+            await _add1(emoji)
+        except Exception as e:
+            if _is_emoji_error(e) and emoji != "😄":
+                await _add1("😄")
+            else:
+                raise
+    except Exception:
+        return False, ("❌ Não consegui salvar nesse pack. "
+                       "Ele é seu? Pack de outra pessoa não vale.")
+    try:
+        s2 = await bot.get_sticker_set(nome)
+        save_pack(user.id, pack_type, nome, len(s2.stickers))
+    except Exception:
+        pass
+    return True, nome
+
+
 def _fit_pack_name(prefix, uname, bot_username, index=None):
     """Monta nome válido (<=64 chars, sem __ duplo)."""
     bot_username = (bot_username or "").strip()
@@ -188,42 +261,6 @@ def del_pack(user_id: int, pack_type: str, pack_name: str):
             conn.close()
     except Exception:
         pass
-
-
-def get_default_pack(user_id: int, pack_type: str):
-    conn = sqlite3.connect(DB_PATH, timeout=15)
-    try:
-        row = conn.execute(
-            "SELECT pack_name FROM packs WHERE user_id=? AND pack_type=? AND is_default=1",
-            (user_id, pack_type)).fetchone()
-        return row[0] if row else None
-    finally:
-        conn.close()
-
-
-def set_default_pack(user_id: int, pack_type: str, pack_name: str):
-    conn = sqlite3.connect(DB_PATH, timeout=15)
-    try:
-        conn.execute(
-            "UPDATE packs SET is_default=0 WHERE user_id=? AND pack_type=?",
-            (user_id, pack_type))
-        conn.execute(
-            "UPDATE packs SET is_default=1 WHERE user_id=? AND pack_type=? AND pack_name=?",
-            (user_id, pack_type, pack_name))
-        conn.commit()
-    finally:
-        conn.close()
-
-
-def clear_default_pack(user_id: int, pack_type: str):
-    conn = sqlite3.connect(DB_PATH, timeout=15)
-    try:
-        conn.execute(
-            "UPDATE packs SET is_default=0 WHERE user_id=? AND pack_type=?",
-            (user_id, pack_type))
-        conn.commit()
-    finally:
-        conn.close()
 
 
 def _is_not_found_error(e):
@@ -517,14 +554,9 @@ async def _create_new(bot, user, me, pack_type: str, title, emoji, mk):
     return None
 
 
-def _done_kb(name, uid, pack_type, show_switch):
-    rows = [[InlineKeyboardButton(
-        "📦 Abrir pack", url=f"https://t.me/addstickers/{name}")]]
-    if show_switch:
-        rows.append([InlineKeyboardButton(
-            "🔀 Trocar pack",
-            callback_data=f"kgc_{uid}_{'v' if pack_type == 'video' else 's'}")])
-    return InlineKeyboardMarkup(rows)
+def _done_kb(name):
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton("📦 Abrir pack", url=f"https://t.me/addstickers/{name}")]])
 
 async def cmd_kang(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.message
@@ -655,91 +687,57 @@ async def cmd_kang(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if cmd_emo:
             emoji = cmd_emo[0]
 
+        # Pack explícito: /kang NOME ou /kang t.me/addstickers/NOME
+        pack_override = None
+        for a in (context.args or []):
+            pack_override = _extrair_pack_nome(a)
+            if pack_override:
+                break
+
         if pack_type == "video" and len(data) > 256 * 1024:
             await status.edit_text("❌ Sticker animado excede 256KB.")
             return
 
         src = getattr(reply.sticker, "set_name", None) if reply.sticker else None
+        fid = getattr(reply.sticker, "file_unique_id", None) if reply.sticker else None
         try:
             valid = await _sync_user_packs(bot, user, me, pack_type, src)
         except Exception:
             valid = []
         usable = [(n, c) for n, c in valid if c < 120]
-        dflt = get_default_pack(user.id, pack_type)
-        dname = dflt if dflt and any(n == dflt for n, _ in usable) else None
-        if not dname and dflt:
-            clear_default_pack(user.id, pack_type)
 
         def mk(emo):
             return _mk_input(data, filename, pack_type, emo)
 
         title = f"{user.first_name}'s Stickers"
-        if dname or len(usable) == 1:
-            target = dname or usable[0][0]
-            if src and target == src:
-                fid = getattr(reply.sticker, "file_unique_id", None) if reply.sticker else None
-                if fid and await _sticker_no_set(bot, src, fid):
-                    # figurinha já é desse pack: só vincula, sem duplicar
-                    tcount = next((c for n, c in usable if n == target), 0)
-                    save_pack(user.id, pack_type, target, tcount)
-                    await status.edit_text(
-                        "✅ <b>Pack reencontrado!</b>\n"
-                        "Essa figurinha já está nele — os próximos /kang vão para cá.",
-                        parse_mode="HTML",
-                        reply_markup=_done_kb(target, user.id, pack_type, False))
-                    return
-                # senão cai no _steal_loop: tenta adicionar (se o pack for seu,
-                # vincula); se for alheio, o add falha e ele usa os seus packs
-            name = await _steal_loop(bot, user, me, pack_type, title, emoji, mk,
-                                     extra_first=[target])
-            if not name:
-                await status.edit_text(
-                    "❌ Não consegui salvar no pack agora, tente de novo em 1 min.")
-                return
-            show_sw = get_default_pack(user.id, pack_type) is not None
-            await status.edit_text(
-                "✨ <b>Figurinha roubada com sucesso!</b>",
-                parse_mode="HTML",
-                reply_markup=_done_kb(name, user.id, pack_type, show_sw))
-            return
-        if not usable:
-            name = await _create_new(bot, user, me, pack_type, title, emoji, mk)
-            if not name:
-                await status.edit_text(
-                    "❌ Não consegui salvar no pack agora, tente de novo em 1 min.")
+
+        if pack_override:
+            ok, res = await _add_direto(bot, user, pack_type, emoji, mk, pack_override)
+            if not ok:
+                await status.edit_text(res, parse_mode="HTML")
                 return
             await status.edit_text(
                 "✨ <b>Figurinha roubada com sucesso!</b>",
                 parse_mode="HTML",
-                reply_markup=_done_kb(name, user.id, pack_type, False))
+                reply_markup=_done_kb(res))
             return
-        # vários packs sem padrão: menu de escolha
-        rows = []
-        for i, (nm, qtd) in enumerate(usable[:10]):
-            label = nm
-            suf = "_by_" + (me.username or "")
-            if suf.lower() != "_by_" and label.lower().endswith(suf.lower()):
-                label = label[: -len(suf)]
-            rows.append([InlineKeyboardButton(
-                    f"📦 {label} ({qtd}/120)", callback_data=f"kg_{i}"),
-                InlineKeyboardButton("⭐", callback_data=f"kgd_{i}")])
-        rows.append([InlineKeyboardButton("✨ Novo pack", callback_data="kg_new")])
-        rows.append([InlineKeyboardButton("⚙️ Gerenciar no @Stickers",
-                                          url="https://t.me/stickers")])
-        rows.append([InlineKeyboardButton("❌ Cancelar", callback_data="kg_x")])
-        tipo = "animado" if pack_type == "video" else "estático"
-        await status.edit_text(
-            f"📦 Salvar sticker <b>{tipo}</b> onde?\n⭐ = sempre usar este",
-            parse_mode="HTML",
-            reply_markup=InlineKeyboardMarkup(rows))
+
+        # Sempre pergunta onde salvar (animado ou não) — sem auto-escolha.
         _remember_pending(status.chat_id, status.message_id, {
             "user_id": user.id,
-            "packs": [nm for nm, _q in usable[:10]],
+            "packs": usable[:10],
+            "src": src,
+            "fid": fid,
+            "me_un": me.username if me else "",
             "data": data,
             "filename": filename,
             "emoji": emoji,
             "pack_type": pack_type,
         })
+        await status.edit_text(
+            _texto_menu_kang(pack_type),
+            parse_mode="HTML",
+            reply_markup=_menu_kang(usable, me.username if me else ""))
         return
 
     except Exception as e:
@@ -785,7 +783,7 @@ def list_packs(user_id: int):
 
 
 async def callback_kang(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Botões do /kang (kg_N / kgd_N / kg_new / kg_x / kgc_uid_t)."""
+    """Botões do /kang (kg_N / kg_new / kg_x / kg_link / kg_menu)."""
     query = update.callback_query
     if not query or not query.data or not query.data.startswith("kg_"):
         return
@@ -795,26 +793,6 @@ async def callback_kang(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except Exception:
         return
     act = query.data[3:]
-    if act.startswith("c_"):
-        # 🔀 desfaz o padrão (dono vai no botão, sem estado pendente)
-        parts = act.split("_")
-        try:
-            owner = int(parts[1])
-        except (ValueError, IndexError):
-            return
-        if not query.from_user or query.from_user.id != owner:
-            try:
-                await query.answer("Só quem chamou pode mexer.", show_alert=True)
-            except Exception:
-                pass
-            return
-        clear_default_pack(owner, "video" if len(parts) > 2 and parts[2] == "v" else "static")
-        try:
-            await query.answer("✅ Padrão removido. O próximo /kang mostra o menu.",
-                               show_alert=True)
-        except Exception:
-            pass
-        return
     pend = pending_kang.get(key)
     if not pend:
         try:
@@ -828,7 +806,38 @@ async def callback_kang(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except Exception:
             pass
         return
-    set_as_default = False
+    if act == "link":
+        try:
+            await query.answer()
+        except Exception:
+            pass
+        try:
+            await query.edit_message_text(
+                "🔗 <b>Usar outro pack</b>\n\nResponda a mídia com:\n"
+                "<code>/kang NOME_DO_PACK</code>\n\n"
+                "Vale o nome (<code>a_meupack_by_bot</code>) ou o link "
+                "(<code>t.me/addstickers/...</code>). O pack precisa ser seu.",
+                parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("🔙 Voltar", callback_data="kg_menu")],
+                    [InlineKeyboardButton("❌ Cancelar", callback_data="kg_x")]]))
+        except Exception:
+            pass
+        return
+    if act == "menu":
+        try:
+            await query.answer()
+        except Exception:
+            pass
+        try:
+            await query.edit_message_text(
+                _texto_menu_kang(pend.get("pack_type") or "static"),
+                parse_mode="HTML",
+                reply_markup=_menu_kang(pend.get("packs") or [],
+                                       pend.get("me_un") or ""))
+        except Exception:
+            pass
+        return
     if act == "x":
         pending_kang.pop(key, None)
         try:
@@ -846,9 +855,6 @@ async def callback_kang(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         if act == "new":
             idx = None
-        elif act.startswith("d_"):
-            idx = int(act[2:])
-            set_as_default = True
         else:
             idx = int(act)
     except (ValueError, TypeError):
@@ -897,19 +903,25 @@ async def callback_kang(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if act == "new":
             name = await _create_new(bot, user, me, pack_type, title, emoji, mk)
         else:
+            chosen = packs[idx][0]
+            src0 = pend.get("src")
+            fid0 = pend.get("fid")
+            if src0 and chosen == src0 and fid0 and await _sticker_no_set(bot, src0, fid0):
+                await query.edit_message_text(
+                    "✅ Essa figurinha <b>já está</b> nesse pack — nada a roubar.",
+                    parse_mode="HTML",
+                    reply_markup=_done_kb(chosen))
+                return
             name = await _steal_loop(bot, user, me, pack_type, title, emoji, mk,
-                                     extra_first=[packs[idx]])
+                                     extra_first=[chosen])
         if not name:
             await query.edit_message_text(
                 "❌ Não consegui salvar no pack agora, tente de novo em 1 min.")
             return
-        if set_as_default:
-            set_default_pack(user.id, pack_type, name)
-        show_sw = get_default_pack(user.id, pack_type) is not None
         await query.edit_message_text(
             "✨ <b>Figurinha roubada com sucesso!</b>",
             parse_mode="HTML",
-            reply_markup=_done_kb(name, user.id, pack_type, show_sw))
+            reply_markup=_done_kb(name))
     except Exception as e:
         if str(e) == "no_username" or "sem @username" in str(e):
             try:
@@ -945,166 +957,6 @@ async def callback_kang(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.edit_message_text("❌ Erro interno ao roubar figurinha.")
         except Exception:
             pass
-
-
-pending_pack = {}
-
-
-def _texto_packs(uid, sta, vid):
-    def _bloco(titulo, packs, pt):
-        if not packs:
-            return ""
-        dflt = get_default_pack(uid, pt)
-        linhas = [f"<b>{titulo}</b>"]
-        for nm, qtd in packs:
-            marca = " ⭐" if nm == dflt else ""
-            linhas.append(f"📦 <code>{nm}</code> ({qtd}/120){marca}")
-        return "\n".join(linhas)
-    partes = ["📦 <b>Seus packs</b>\nToque num pack p/ definir como padrão do /kang.",
-              _bloco("Estáticos", sta, "static"),
-              _bloco("Animados", vid, "video")]
-    return "\n\n".join(p for p in partes if p)
-
-
-def _teclado_packs(uid, sta, vid):
-    rows = []
-    for tag, packs, pt in (("s", sta[:10], "static"), ("v", vid[:10], "video")):
-        dflt = get_default_pack(uid, pt)
-        for i, (nm, qtd) in enumerate(packs):
-            estrela = "⭐" if nm == dflt else "📦"
-            rows.append([
-                InlineKeyboardButton(f"{estrela} {i + 1} ({qtd}/120)",
-                                     callback_data=f"pk_{tag}{i}"),
-                InlineKeyboardButton("🗑", callback_data=f"pkd_{tag}{i}"),
-            ])
-    rows.append([InlineKeyboardButton("❌ Fechar", callback_data="pk_x")])
-    return InlineKeyboardMarkup(rows)
-
-
-async def cmd_pack(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """/pack: gerencia seus packs (ver, definir padrão, esquecer).
-
-    Independente do /kang — aqui nada é roubado, só organiza.
-    Útil p/ desfazer vínculo errado (ex. pack alheio marcado como seu).
-    """
-    msg = update.message
-    if not msg or not msg.from_user:
-        return
-    bot = context.bot
-    user = msg.from_user
-    try:
-        me = await bot.get_me()
-    except Exception:
-        me = None
-    if me is None:
-        await msg.reply_text("❌ Não consegui falar com o Telegram agora.")
-        return
-    status = await msg.reply_text("📦 Lendo seus packs...")
-    try:
-        sta = [(n, c) for n, c in await _sync_user_packs(bot, user, me, "static") if c < 120]
-        vid = [(n, c) for n, c in await _sync_user_packs(bot, user, me, "video") if c < 120]
-    except Exception:
-        sta, vid = [], []
-    if not sta and not vid:
-        await status.edit_text(
-            "📦 Você ainda não tem packs utilizáveis comigo.\n"
-            "Roube uma figurinha com /kang que eu crio o primeiro.")
-        return
-    pending_pack[(status.chat_id, status.message_id)] = {
-        "user_id": user.id,
-        "s": sta[:10],
-        "v": vid[:10],
-        "ts": time.time(),
-    }
-    if len(pending_pack) > 200:
-        pending_pack.pop(next(iter(pending_pack)), None)
-    await status.edit_text(_texto_packs(user.id, sta, vid),
-                           parse_mode="HTML",
-                           reply_markup=_teclado_packs(user.id, sta, vid))
-
-
-async def callback_pack(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Botões do /pack (pk_sN / pk_vN / pkd_sN / pkd_vN / pk_x)."""
-    query = update.callback_query
-    if not query or not query.data or not query.data.startswith("pk_"):
-        return
-    try:
-        key = (query.message.chat.id, query.message.message_id)
-    except Exception:
-        return
-    act = query.data[3:]
-    if act == "x":
-        pending_pack.pop(key, None)
-        try:
-            await query.message.delete()
-        except Exception:
-            pass
-        try:
-            await query.answer()
-        except Exception:
-            pass
-        return
-    pend = pending_pack.get(key)
-    if not pend or time.time() - pend.get("ts", 0) > 900:
-        pending_pack.pop(key, None)
-        try:
-            await query.answer("Menu expirado — mande /pack de novo.")
-        except Exception:
-            pass
-        return
-    if not query.from_user or query.from_user.id != pend.get("user_id"):
-        try:
-            await query.answer("Só quem chamou pode mexer.", show_alert=True)
-        except Exception:
-            pass
-        return
-    uid = pend["user_id"]
-    try:
-        rest = act[1:] if act.startswith("d") else act
-        tag, idx = rest[0], int(rest[1:])
-        if tag not in ("s", "v") or idx < 0:
-            raise ValueError("opção")
-        is_forget = act.startswith("d")
-        pt = "static" if tag == "s" else "video"
-        lista = pend["s"] if tag == "s" else pend["v"]
-        nome = lista[idx][0]
-        if is_forget:
-            del_pack(uid, pt, nome)
-            if tag == "s":
-                pend["s"] = [p for p in pend["s"] if p[0] != nome]
-            else:
-                pend["v"] = [p for p in pend["v"] if p[0] != nome]
-            await query.answer("🗑 Esqueci esse pack. O próximo /kang redescobre os seus.")
-        elif get_default_pack(uid, pt) == nome:
-            clear_default_pack(uid, pt)
-            await query.answer("Padrão removido.")
-        else:
-            set_default_pack(uid, pt, nome)
-            await query.answer("⭐ Padrão do /kang definido!")
-    except (ValueError, IndexError, KeyError):
-        try:
-            await query.answer("Opção expirada — mande /pack de novo.", show_alert=True)
-        except Exception:
-            pass
-        return
-    sta, vid = pend["s"], pend["v"]
-    if not sta and not vid:
-        pending_pack.pop(key, None)
-        try:
-            await query.edit_message_text("📦 Sem packs na lista. Manda /pack p/ reler.")
-        except Exception:
-            pass
-        return
-    try:
-        await query.edit_message_text(_texto_packs(uid, sta, vid),
-                                      parse_mode="HTML",
-                                      reply_markup=_teclado_packs(uid, sta, vid))
-    except Exception:
-        pass
-    try:
-        await query.answer()
-    except Exception:
-        pass
 
 
 init_db()
