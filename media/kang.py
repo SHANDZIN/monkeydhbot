@@ -375,6 +375,22 @@ async def _sync_user_packs(bot, user, me, pack_type: str, src=None):
     return out
 
 
+async def _sticker_no_set(bot, set_name, file_unique_id):
+    """Confere se a figurinha já está no pack (evita vincular pack alheio
+    como seu e evita duplicar a sua própria)."""
+    if not set_name or not file_unique_id:
+        return False
+    try:
+        s = await bot.get_sticker_set(set_name)
+    except Exception:
+        return False
+    try:
+        return any(getattr(st, "file_unique_id", None) == file_unique_id
+                   for st in (getattr(s, "stickers", None) or []))
+    except Exception:
+        return False
+
+
 async def _steal_loop(bot, user, me, pack_type: str, title, emoji, mk, extra_first=None):
     """Tenta adicionar ao pack existente ou criar. Retorna o nome ou None."""
     async def _create_with_fallback(name):
@@ -661,15 +677,19 @@ async def cmd_kang(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if dname or len(usable) == 1:
             target = dname or usable[0][0]
             if src and target == src:
-                # figurinha já é desse pack: só vincula, sem duplicar
-                tcount = next((c for n, c in usable if n == target), 0)
-                save_pack(user.id, pack_type, target, tcount)
-                await status.edit_text(
-                    "✅ <b>Pack reencontrado!</b>\n"
-                    "Essa figurinha já está nele — os próximos /kang vão para cá.",
-                    parse_mode="HTML",
-                    reply_markup=_done_kb(target, user.id, pack_type, False))
-                return
+                fid = getattr(reply.sticker, "file_unique_id", None) if reply.sticker else None
+                if fid and await _sticker_no_set(bot, src, fid):
+                    # figurinha já é desse pack: só vincula, sem duplicar
+                    tcount = next((c for n, c in usable if n == target), 0)
+                    save_pack(user.id, pack_type, target, tcount)
+                    await status.edit_text(
+                        "✅ <b>Pack reencontrado!</b>\n"
+                        "Essa figurinha já está nele — os próximos /kang vão para cá.",
+                        parse_mode="HTML",
+                        reply_markup=_done_kb(target, user.id, pack_type, False))
+                    return
+                # senão cai no _steal_loop: tenta adicionar (se o pack for seu,
+                # vincula); se for alheio, o add falha e ele usa os seus packs
             name = await _steal_loop(bot, user, me, pack_type, title, emoji, mk,
                                      extra_first=[target])
             if not name:
@@ -925,6 +945,166 @@ async def callback_kang(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.edit_message_text("❌ Erro interno ao roubar figurinha.")
         except Exception:
             pass
+
+
+pending_pack = {}
+
+
+def _texto_packs(uid, sta, vid):
+    def _bloco(titulo, packs, pt):
+        if not packs:
+            return ""
+        dflt = get_default_pack(uid, pt)
+        linhas = [f"<b>{titulo}</b>"]
+        for nm, qtd in packs:
+            marca = " ⭐" if nm == dflt else ""
+            linhas.append(f"📦 <code>{nm}</code> ({qtd}/120){marca}")
+        return "\n".join(linhas)
+    partes = ["📦 <b>Seus packs</b>\nToque num pack p/ definir como padrão do /kang.",
+              _bloco("Estáticos", sta, "static"),
+              _bloco("Animados", vid, "video")]
+    return "\n\n".join(p for p in partes if p)
+
+
+def _teclado_packs(uid, sta, vid):
+    rows = []
+    for tag, packs, pt in (("s", sta[:10], "static"), ("v", vid[:10], "video")):
+        dflt = get_default_pack(uid, pt)
+        for i, (nm, qtd) in enumerate(packs):
+            estrela = "⭐" if nm == dflt else "📦"
+            rows.append([
+                InlineKeyboardButton(f"{estrela} {i + 1} ({qtd}/120)",
+                                     callback_data=f"pk_{tag}{i}"),
+                InlineKeyboardButton("🗑", callback_data=f"pkd_{tag}{i}"),
+            ])
+    rows.append([InlineKeyboardButton("❌ Fechar", callback_data="pk_x")])
+    return InlineKeyboardMarkup(rows)
+
+
+async def cmd_pack(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/pack: gerencia seus packs (ver, definir padrão, esquecer).
+
+    Independente do /kang — aqui nada é roubado, só organiza.
+    Útil p/ desfazer vínculo errado (ex. pack alheio marcado como seu).
+    """
+    msg = update.message
+    if not msg or not msg.from_user:
+        return
+    bot = context.bot
+    user = msg.from_user
+    try:
+        me = await bot.get_me()
+    except Exception:
+        me = None
+    if me is None:
+        await msg.reply_text("❌ Não consegui falar com o Telegram agora.")
+        return
+    status = await msg.reply_text("📦 Lendo seus packs...")
+    try:
+        sta = [(n, c) for n, c in await _sync_user_packs(bot, user, me, "static") if c < 120]
+        vid = [(n, c) for n, c in await _sync_user_packs(bot, user, me, "video") if c < 120]
+    except Exception:
+        sta, vid = [], []
+    if not sta and not vid:
+        await status.edit_text(
+            "📦 Você ainda não tem packs utilizáveis comigo.\n"
+            "Roube uma figurinha com /kang que eu crio o primeiro.")
+        return
+    pending_pack[(status.chat_id, status.message_id)] = {
+        "user_id": user.id,
+        "s": sta[:10],
+        "v": vid[:10],
+        "ts": time.time(),
+    }
+    if len(pending_pack) > 200:
+        pending_pack.pop(next(iter(pending_pack)), None)
+    await status.edit_text(_texto_packs(user.id, sta, vid),
+                           parse_mode="HTML",
+                           reply_markup=_teclado_packs(user.id, sta, vid))
+
+
+async def callback_pack(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Botões do /pack (pk_sN / pk_vN / pkd_sN / pkd_vN / pk_x)."""
+    query = update.callback_query
+    if not query or not query.data or not query.data.startswith("pk_"):
+        return
+    try:
+        key = (query.message.chat.id, query.message.message_id)
+    except Exception:
+        return
+    act = query.data[3:]
+    if act == "x":
+        pending_pack.pop(key, None)
+        try:
+            await query.message.delete()
+        except Exception:
+            pass
+        try:
+            await query.answer()
+        except Exception:
+            pass
+        return
+    pend = pending_pack.get(key)
+    if not pend or time.time() - pend.get("ts", 0) > 900:
+        pending_pack.pop(key, None)
+        try:
+            await query.answer("Menu expirado — mande /pack de novo.")
+        except Exception:
+            pass
+        return
+    if not query.from_user or query.from_user.id != pend.get("user_id"):
+        try:
+            await query.answer("Só quem chamou pode mexer.", show_alert=True)
+        except Exception:
+            pass
+        return
+    uid = pend["user_id"]
+    try:
+        rest = act[1:] if act.startswith("d") else act
+        tag, idx = rest[0], int(rest[1:])
+        if tag not in ("s", "v") or idx < 0:
+            raise ValueError("opção")
+        is_forget = act.startswith("d")
+        pt = "static" if tag == "s" else "video"
+        lista = pend["s"] if tag == "s" else pend["v"]
+        nome = lista[idx][0]
+        if is_forget:
+            del_pack(uid, pt, nome)
+            if tag == "s":
+                pend["s"] = [p for p in pend["s"] if p[0] != nome]
+            else:
+                pend["v"] = [p for p in pend["v"] if p[0] != nome]
+            await query.answer("🗑 Esqueci esse pack. O próximo /kang redescobre os seus.")
+        elif get_default_pack(uid, pt) == nome:
+            clear_default_pack(uid, pt)
+            await query.answer("Padrão removido.")
+        else:
+            set_default_pack(uid, pt, nome)
+            await query.answer("⭐ Padrão do /kang definido!")
+    except (ValueError, IndexError, KeyError):
+        try:
+            await query.answer("Opção expirada — mande /pack de novo.", show_alert=True)
+        except Exception:
+            pass
+        return
+    sta, vid = pend["s"], pend["v"]
+    if not sta and not vid:
+        pending_pack.pop(key, None)
+        try:
+            await query.edit_message_text("📦 Sem packs na lista. Manda /pack p/ reler.")
+        except Exception:
+            pass
+        return
+    try:
+        await query.edit_message_text(_texto_packs(uid, sta, vid),
+                                      parse_mode="HTML",
+                                      reply_markup=_teclado_packs(uid, sta, vid))
+    except Exception:
+        pass
+    try:
+        await query.answer()
+    except Exception:
+        pass
 
 
 init_db()
