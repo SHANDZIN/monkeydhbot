@@ -648,6 +648,7 @@ async def download_worker():
 async def process_download(update, context, url, status_msg, mode, resolution, title_hint):
     chat_id = update.effective_chat.id
     t0 = time.time()
+    t_conv = 0.0
 
     if _id_youtube_ok(url) is False:
         await edit_status(status_msg, "❌ Link do YouTube incompleto (ID cortado). Copie o link inteiro.")
@@ -811,7 +812,6 @@ async def process_download(update, context, url, status_msg, mode, resolution, t
         thumb_path = None
 
         real_w, real_h = (0, 0)
-        t_conv = 0.0
 
         if mode == 'audio':
             if has_ffmpeg():
