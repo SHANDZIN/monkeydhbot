@@ -353,7 +353,11 @@ def base_ydl_opts(extra=None) -> dict:
         'noprogress': True,
         'concurrent_fragment_downloads': N_FRAGMENTS,
         'buffersize': 4 * 1024 * 1024,
-        'http_chunk_size': None,
+        # VPS Oracle: IPv6 de datacenter vive com rota quebrada/lenta e trava
+        # o download em stall; força IPv4. Chunks de 10MB mitigam o throttle
+        # do YouTube no downloader nativo (quando o aria2c não assume).
+        'force_ipv4': True,
+        'http_chunk_size': 10 * 1024 * 1024,
         'user_agent': 'Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36',
         # Deno resolve o challenge EJS do YouTube melhor que o Node;
         # node fica de fallback. (Forçar só node quebrava vídeos com challenge novo.)
@@ -747,11 +751,11 @@ async def process_download(update, context, url, status_msg, mode, resolution, t
             'format': spec,
         })
 
-        if has_aria2c():
+        if has_aria2c() and os.getenv("USE_ARIA2", "1") == "1":
             ydl_opts['external_downloader'] = 'aria2c'
             ydl_opts['external_downloader_args'] = ['--min-split-size=1M', f'--max-connection-per-server={ARIA_SPLIT}', f'--split={ARIA_SPLIT}']
         else:
-            print("ℹ️ aria2c ausente (`sudo apt install -y aria2` acelera HLS/fragmentado).")
+            print("ℹ️ downloader nativo (USE_ARIA2=0 ou aria2c ausente).")
 
         downloaded = False
         for attempt in (1, 2):
@@ -841,6 +845,7 @@ async def process_download(update, context, url, status_msg, mode, resolution, t
                     print(f"ffmpeg falhou, enviando original: {e}")
                 finally:
                     t_conv = time.time() - t0_conv
+                    print(f"🎧 conversão mp3: {t_conv:.1f}s")
             else:
                 print("⚠️ ffmpeg não encontrado: enviando áudio sem converter para MP3.")
 
