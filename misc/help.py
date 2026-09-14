@@ -12,7 +12,7 @@ TOPICS = {
         "• É preciso ter iniciado o bot no privado com /start (exigência do Telegram)\n"
         "• Vídeo vira sticker animado (até 256KB)\n"
         "• Sempre pergunta em qual pack salvar (animado ou não).\n\n"
-        "• Passe o pack na hora: <code>/kang a_meupack_by_bot</code>\n"
+        "• Pack novo só é criado sozinho quando os seus lotam (120).\n"
         "• Gerenciar/apagar packs é no @Stickers oficial")),
     "jogar": ("Games", (
         "<b>/jogar</b> — lobby de jogos no grupo.\n\n"
