@@ -377,27 +377,51 @@ async def _sticker_no_set(bot, set_name, file_unique_id):
         return False
 
 
+async def _com_retry(coro_fn, tents=3):
+    """Executa coro_fn() com backoff em erro transitório de rede.
+
+    Erro definitivo (pack cheio, emoji, sem direito) sai na hora;
+    timeout/rede tenta de novo. Evita 'Erro interno' em soluço do Telegram.
+    """
+    last = None
+    for tent in range(tents):
+        try:
+            return await coro_fn()
+        except Exception as e:
+            last = e
+            low = str(e).lower()
+            if tent < tents - 1 and any(h in low for h in (
+                    "timed out", "timeout", "timedout", "connection reset",
+                    "connection refused", "unexpected eof",
+                    "temporary failure", "bad gateway", "gateway timeout",
+                    "service unavailable", "try again")):
+                await asyncio.sleep(2 * (tent + 1))
+                continue
+            raise
+    raise last
+
+
 async def _steal_loop(bot, user, me, pack_type: str, title, emoji, mk, extra_first=None):
     """Tenta adicionar ao pack existente ou criar. Retorna o nome ou None."""
     async def _create_with_fallback(name):
         try:
-            await bot.create_new_sticker_set(
-                user_id=user.id, name=name, title=title, stickers=[mk(emoji)])
+            await _com_retry(lambda: bot.create_new_sticker_set(
+                user_id=user.id, name=name, title=title, stickers=[mk(emoji)]))
         except Exception as e:
             if _is_emoji_error(e) and emoji != "😄":
-                await bot.create_new_sticker_set(
-                    user_id=user.id, name=name, title=title, stickers=[mk("😄")])
+                await _com_retry(lambda: bot.create_new_sticker_set(
+                    user_id=user.id, name=name, title=title, stickers=[mk("😄")]))
             else:
                 raise
 
     async def _add_with_fallback(name):
         try:
-            await bot.add_sticker_to_set(
-                user_id=user.id, name=name, sticker=mk(emoji))
+            await _com_retry(lambda: bot.add_sticker_to_set(
+                user_id=user.id, name=name, sticker=mk(emoji)))
         except Exception as e:
             if _is_emoji_error(e) and emoji != "😄":
-                await bot.add_sticker_to_set(
-                    user_id=user.id, name=name, sticker=mk("😄"))
+                await _com_retry(lambda: bot.add_sticker_to_set(
+                    user_id=user.id, name=name, sticker=mk("😄")))
             else:
                 raise
 
@@ -467,12 +491,12 @@ async def _create_new(bot, user, me, pack_type: str, emoji, mk):
     async def _create(name, num):
         title = base_title if num == 0 else f"{base_title} {num + 1}"
         try:
-            await bot.create_new_sticker_set(
-                user_id=user.id, name=name, title=title, stickers=[mk(emoji)])
+            await _com_retry(lambda: bot.create_new_sticker_set(
+                user_id=user.id, name=name, title=title, stickers=[mk(emoji)]))
         except Exception as e:
             if _is_emoji_error(e) and emoji != "😄":
-                await bot.create_new_sticker_set(
-                    user_id=user.id, name=name, title=title, stickers=[mk("😄")])
+                await _com_retry(lambda: bot.create_new_sticker_set(
+                    user_id=user.id, name=name, title=title, stickers=[mk("😄")]))
             else:
                 raise
 
