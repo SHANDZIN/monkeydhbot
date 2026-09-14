@@ -167,17 +167,19 @@ def _texto_menu_kang(pack_type):
     return f"📦 Salvar sticker <b>{tipo}</b> onde?"
 
 
-def _menu_kang(usable, me_un):
-    """Menu: só a lista de packs + cancelar. Pack novo é automático (só
-    quando todos estão cheios)."""
+def _menu_kang(usable, me_un, so_criar=False):
+    """Menu: lista de packs + cancelar (+ criar só no modo cego)."""
     rows = []
-    for i, (nm, qtd) in enumerate(usable[:10]):
-        label = nm
-        suf = "_by_" + (me_un or "")
-        if suf.lower() != "_by_" and label.lower().endswith(suf.lower()):
-            label = label[: -len(suf)]
-        rows.append([InlineKeyboardButton(
-            f"📦 {label} ({qtd}/120)", callback_data=f"kg_{i}")])
+    if not so_criar:
+        for i, (nm, qtd) in enumerate(usable[:10]):
+            label = nm
+            suf = "_by_" + (me_un or "")
+            if suf.lower() != "_by_" and label.lower().endswith(suf.lower()):
+                label = label[: -len(suf)]
+            rows.append([InlineKeyboardButton(
+                f"📦 {label} ({qtd}/120)", callback_data=f"kg_{i}")])
+    else:
+        rows.append([InlineKeyboardButton("✨ Criar pack novo", callback_data="kg_new")])
     rows.append([InlineKeyboardButton("❌ Cancelar", callback_data="kg_x")])
     return InlineKeyboardMarkup(rows)
 
@@ -648,16 +650,38 @@ async def cmd_kang(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return _mk_input(data, filename, pack_type, emo)
 
         if not usable:
-            # tudo cheio (ou nenhum pack): cria novo automaticamente
-            name = await _create_new(bot, user, me, pack_type, emoji, mk)
-            if not name:
+            if valid:
+                # conhecidos, todos cheios: cria novo automaticamente
+                name = await _create_new(bot, user, me, pack_type, emoji, mk)
+                if not name:
+                    await status.edit_text(
+                        "❌ Não consegui salvar no pack agora, tente de novo em 1 min.")
+                    return
                 await status.edit_text(
-                    "❌ Não consegui salvar no pack agora, tente de novo em 1 min.")
+                    "✨ <b>Figurinha roubada com sucesso!</b>",
+                    parse_mode="HTML",
+                    reply_markup=_done_kb(name))
                 return
+            # cego (nada conhecido): pergunta em vez de sair criando pack
+            _remember_pending(status.chat_id, status.message_id, {
+                "user_id": user.id,
+                "packs": [],
+                "src": src,
+                "fid": fid,
+                "me_un": me.username if me else "",
+                "data": data,
+                "filename": filename,
+                "emoji": emoji,
+                "pack_type": pack_type,
+            })
+            tipo0 = "animado" if pack_type == "video" else "estático"
             await status.edit_text(
-                "✨ <b>Figurinha roubada com sucesso!</b>",
+                f"📦 Não achei nenhum pack seu de sticker {tipo0}.\n\n"
+                f"Se você tem pack com nome personalizado, roube uma figurinha "
+                f"<b>dele</b> uma vez que eu memorizo. 🙂\n"
+                f"Ou toque abaixo p/ eu criar um novo:",
                 parse_mode="HTML",
-                reply_markup=_done_kb(name))
+                reply_markup=_menu_kang([], "", so_criar=True))
             return
 
         _remember_pending(status.chat_id, status.message_id, {
@@ -758,7 +782,10 @@ async def callback_kang(update: Update, context: ContextTypes.DEFAULT_TYPE):
             pass
         return
     try:
-        idx = int(act)
+        if act == "new":
+            idx = None
+        else:
+            idx = int(act)
     except (ValueError, TypeError):
         try:
             await query.answer("Opção inválida.")
@@ -766,7 +793,7 @@ async def callback_kang(update: Update, context: ContextTypes.DEFAULT_TYPE):
             pass
         return
     packs = pend.get("packs") or []
-    if idx < 0 or idx >= len(packs):
+    if idx is not None and (idx < 0 or idx >= len(packs)):
         pending_kang.pop(key, None)
         try:
             await query.answer("Opção expirada — mande /kang de novo.", show_alert=True)
@@ -802,45 +829,51 @@ async def callback_kang(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return _mk_input(data, filename, pack_type, emo)
 
         title = f"{user.first_name}'s Stickers"
-        chosen = packs[idx][0]
-        src0 = pend.get("src")
-        fid0 = pend.get("fid")
-        if src0 and chosen == src0 and fid0 and await _sticker_no_set(bot, src0, fid0):
-            await query.edit_message_text(
-                "✅ Essa figurinha <b>já está</b> nesse pack — nada a roubar.",
-                parse_mode="HTML",
-                reply_markup=_done_kb(chosen))
-            return
-        # revalida o escolhido: pack apagado depois do menu sai da lista
-        try:
-            s0 = await bot.get_sticker_set(chosen)
-            vivos = len(getattr(s0, "stickers", None) or [])
-        except Exception as e0:
-            vivos = -1
-            if _is_not_found_error(e0):
-                del_pack(user.id, pack_type, chosen)
-        if vivos < 0 or vivos >= 120:
-            pend["packs"] = [(n, c) for n, c in packs if n != chosen]
-            if not pend["packs"]:
+        if act == "new":
+            name = await _create_new(bot, user, me, pack_type, emoji, mk)
+        else:
+            chosen = packs[idx][0]
+            src0 = pend.get("src")
+            fid0 = pend.get("fid")
+            if src0 and chosen == src0 and fid0 and await _sticker_no_set(bot, src0, fid0):
+                # já está no pack: memoriza (aprende nome personalizado) sem duplicar
+                tc0 = next((c for n, c in packs if n == chosen), 0)
+                save_pack(user.id, pack_type, chosen, tc0)
+                await query.edit_message_text(
+                    "✅ Essa figurinha <b>já está</b> nesse pack — memorizei ele p/ os próximos /kang.",
+                    parse_mode="HTML",
+                    reply_markup=_done_kb(chosen))
+                return
+            # revalida o escolhido: pack apagado depois do menu sai da lista
+            try:
+                s0 = await bot.get_sticker_set(chosen)
+                vivos = len(getattr(s0, "stickers", None) or [])
+            except Exception as e0:
+                vivos = -1
+                if _is_not_found_error(e0):
+                    del_pack(user.id, pack_type, chosen)
+            if vivos < 0 or vivos >= 120:
+                pend["packs"] = [(n, c) for n, c in packs if n != chosen]
+                if not pend["packs"]:
+                    try:
+                        await query.answer("Esse pack sumiu. Manda /kang de novo.", show_alert=True)
+                    except Exception:
+                        pass
+                    return
                 try:
-                    await query.answer("Esse pack sumiu. Manda /kang de novo.", show_alert=True)
+                    await query.answer("Esse pack sumiu — escolhe outro.")
+                except Exception:
+                    pass
+                try:
+                    await query.edit_message_text(
+                        _texto_menu_kang(pack_type),
+                        parse_mode="HTML",
+                        reply_markup=_menu_kang(pend["packs"], pend.get("me_un") or ""))
                 except Exception:
                     pass
                 return
-            try:
-                await query.answer("Esse pack sumiu — escolhe outro.")
-            except Exception:
-                pass
-            try:
-                await query.edit_message_text(
-                    _texto_menu_kang(pack_type),
-                    parse_mode="HTML",
-                    reply_markup=_menu_kang(pend["packs"], pend.get("me_un") or ""))
-            except Exception:
-                pass
-            return
-        name = await _steal_loop(bot, user, me, pack_type, title, emoji, mk,
-                                 extra_first=[chosen])
+            name = await _steal_loop(bot, user, me, pack_type, title, emoji, mk,
+                                     extra_first=[chosen])
         if not name:
             await query.edit_message_text(
                 "❌ Não consegui salvar no pack agora, tente de novo em 1 min.")

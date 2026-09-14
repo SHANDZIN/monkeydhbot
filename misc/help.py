@@ -12,6 +12,7 @@ TOPICS = {
         "• É preciso ter iniciado o bot no privado com /start (exigência do Telegram)\n"
         "• Vídeo vira sticker animado (até 256KB)\n"
         "• Sempre pergunta em qual pack salvar (animado ou não).\n\n"
+        "• Pack com nome personalizado? Roube uma figurinha dele uma vez que o bot memoriza.\n"
         "• Pack novo só é criado sozinho quando os seus lotam (120).\n"
         "• Gerenciar/apagar packs é no @Stickers oficial")),
     "jogar": ("Games", (
