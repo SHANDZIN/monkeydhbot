@@ -2,7 +2,7 @@
 # MonkeyDhBot — instalador Oracle Cloud Ampere A1 (ARM, 4 OCPU / 24GB). Requer sudo.
 # Ubuntu 22.04/24.04 aarch64. Serviço systemd de SISTEMA (roda mesmo sem login).
 # Uso:
-#   git clone <seu-repo> ~/bot && cd ~/bot
+#   git clone git@github.com:SHANDZIN/monkeydhbot.git ~/bot && cd ~/bot
 #   chmod +x oracle/install.sh && ./oracle/install.sh
 #   nano .env   # BOT_TOKEN, OWNER_ID, YOUTUBE_API_KEY...
 #   sudo systemctl start bot && sudo journalctl -u bot -f

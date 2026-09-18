@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Configura auth SSH (deploy key read-only) p/ repo PRIVADO na VM Oracle.
+# Configura auth SSH (deploy key read-only) p/ repo PRIVADO SHANDZIN/monkeydhbot na VM Oracle.
 # Rode COMO O MESMO USUÁRIO do serviço (`User=` no oracle/bot.service) —
 # senão o /atualizar continua sem acesso.
 # Uso:
 #   chmod +x oracle/git-ssh.sh && ./oracle/git-ssh.sh
-#   # cadastre a chave exibida em GitHub > repo > Settings > Deploy keys (read-only)
+#   # cadastre a chave exibida em GitHub > SHANDZIN/monkeydhbot > Settings > Deploy keys (read-only)
 #   ./oracle/git-ssh.sh --test
 set -euo pipefail
 
@@ -41,7 +41,7 @@ fi
 
 echo ""
 echo "1) Copie a chave abaixo e cadastre em:"
-echo "   GitHub > seu repo > Settings > Deploy keys > Add (read-only, sem write):"
+echo "   GitHub > SHANDZIN/monkeydhbot > Settings > Deploy keys > Add (read-only, sem write):"
 echo "---"
 cat "$KEY.pub"
 echo "---"
@@ -58,7 +58,7 @@ if [[ "$URL_ATUAL" == https://github.com/* ]]; then
 elif [[ "$URL_ATUAL" == git@github.com:* ]]; then
   echo "Remote já é SSH, nada a trocar."
 else
-  echo "Remote desconhecido, ajuste manual: git remote set-url origin git@github.com:USER/REPO.git"
+  echo "Remote desconhecido, ajuste manual: git remote set-url origin git@github.com:SHANDZIN/monkeydhbot.git"
 fi
 echo ""
 echo "3) Testando (esperado: 'Hi USER! You've successfully authenticated'):"

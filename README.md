@@ -13,7 +13,7 @@ abrir porta de entrada além do SSH.
 ### 1. Instalação
 
 ```bash
-git clone <seu-repo> ~/bot && cd ~/bot
+git clone git@github.com:SHANDZIN/monkeydhbot.git ~/bot && cd ~/bot
 chmod +x oracle/*.sh && ./oracle/install.sh
 ```
 
@@ -57,7 +57,7 @@ não-interativa. Rode **como o mesmo usuário do serviço** (`User=` no
 
 ```bash
 ./oracle/git-ssh.sh
-# cadastre a chave exibida em GitHub > repo > Settings > Deploy keys (read-only)
+# cadastre a chave exibida em GitHub > SHANDZIN/monkeydhbot > Settings > Deploy keys (read-only)
 ./oracle/git-ssh.sh --test   # esperado: "Hi USER! You've successfully authenticated"
 sudo systemctl restart bot
 ```
