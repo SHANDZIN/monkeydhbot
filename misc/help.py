@@ -34,8 +34,8 @@ _owners = {}
 
 def _remember(chat_id, message_id, owner):
     _owners[(chat_id, message_id)] = owner
-    if len(_owners) > 200:
-        _owners.clear()
+    while len(_owners) > 200:
+        _owners.pop(next(iter(_owners)))
 
 
 def _menu():
@@ -68,11 +68,15 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def help_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    if not query or not query.data:
+    if not query or not query.data or not query.message:
         return
     arg = query.data.split("_", 1)[1] if "_" in query.data else ""
-    owner = _owners.get((query.message.chat_id, query.message.message_id))
-    if owner and query.from_user.id != owner:
+    key = (query.message.chat_id, query.message.message_id)
+    owner = _owners.get(key)
+    if owner is None:
+        await query.answer("Menu expirado — mande /help de novo.", show_alert=True)
+        return
+    if query.from_user.id != owner:
         try:
             await query.answer("❌ Só quem pediu pode mexer.", show_alert=True)
         except Exception:
@@ -81,6 +85,7 @@ async def help_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         if arg == "x":
             await query.message.delete()
+            _owners.pop(key, None)
         elif arg == "back":
             await query.edit_message_text(
                 "🐒 <b>Ajuda</b> — toque em um comando para ver como usar:" + FOOTER,

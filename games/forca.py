@@ -28,7 +28,7 @@ def _safe_nome(nome):
 def aparar_forca():
     agora = time.time()
     velhos = [u for u, j in jogos_ativos.items()
-              if j.jogo_encerrado and agora - (j.finished_at or agora) > TTL_FORCA]
+              if agora - (j.finished_at or j.created_at) > TTL_FORCA]
     for u in velhos:
         jogos_ativos.pop(u, None)
     while len(jogos_ativos) > MAX_JOGOS_FORCA:
@@ -54,6 +54,8 @@ class JogoDaForca:
         self.owner_id = owner_id
         self.owner_nome = owner_nome
         self.msg_id = None
+        self.chat_id = None
+        self.created_at = time.time()
         self.finished_at = None
         self.modo = modo
         self.pontos = {}
@@ -66,11 +68,13 @@ class JogoDaForca:
             return "Jogo encerrado. Use /jogar para começar um novo jogo."
 
         palavra_oculta = ""
-        palavra_normalizada = self._normalizar(self.palavra_secreta)
-
-        for letra_original, letra_norm in zip(self.palavra_secreta, palavra_normalizada):
-            if letra_norm in self.letras_corretas or not letra_original.isalpha():
-                palavra_oculta += letra_original + " "
+        # por caractere original (não zip com a forma normalizada: NFD pode
+        # encolher a palavra e esconder letras p/ sempre)
+        for ch in self.palavra_secreta:
+            norm = self._normalizar(ch)
+            alfas = [c for c in norm if c.isalpha()]
+            if not ch.isalpha() or not alfas or all(c in self.letras_corretas for c in alfas):
+                palavra_oculta += ch + " "
             else:
                 palavra_oculta += "_ "
 
@@ -119,6 +123,10 @@ class JogoDaForca:
     def tentar_letra(self, letra, uid=0, nome='Jogador'):
         if self.jogo_encerrado: return "O jogo já acabou."
         letra = letra.upper()
+        if len(letra) != 1 or letra not in self.letras_disponiveis:
+            return "Escolha uma letra de A a Z."
+        if letra in self.letras_corretas or letra in self.letras_erradas:
+            return "Você já usou essa letra!"
 
         palavra_normalizada = self._normalizar(self.palavra_secreta)
         if letra in palavra_normalizada:
@@ -128,14 +136,7 @@ class JogoDaForca:
                 e[0] = nome
                 e[1] += 1
             if self._checar_vitoria():
-                self.jogo_encerrado = True
-                if self.modo == 'versus' and self.pontos:
-                    wid = max(self.pontos.items(), key=lambda kv: kv[1][1])[0]
-                    wnome = self.pontos[wid][0]
-                    _reg_f(wid, wnome, 'v')
-                    return (f"🎉 **Fim!** Palavra: {self.palavra_secreta}\n"
-                            f"🏆 **{wnome}** venceu a rodada!")
-                return f"🎉 **Parabéns!** Você acertou: {self.palavra_secreta}"
+                return self._encerrar_vitoria()
             return f"👍 Boa! A letra {letra} existe."
         else:
             self.letras_erradas.add(letra)
@@ -145,6 +146,17 @@ class JogoDaForca:
                     return f"💀 **Fim de jogo!** A palavra era: {self.palavra_secreta}"
                 return f"💀 **Game Over!** A palavra era: {self.palavra_secreta}"
             return f"👎 A letra {letra} não existe na palavra."
+
+    def _encerrar_vitoria(self):
+        self.jogo_encerrado = True
+        self.finished_at = time.time()
+        if self.modo == 'versus' and self.pontos:
+            wid = max(self.pontos.items(), key=lambda kv: kv[1][1])[0]
+            wnome = self.pontos[wid][0]
+            _reg_f(wid, wnome, 'v')
+            return (f"🎉 **Fim!** Palavra: {self.palavra_secreta}\n"
+                    f"🏆 **{wnome}** venceu a rodada!")
+        return f"🎉 **Parabéns!** Você acertou: {self.palavra_secreta}"
 
     def usar_dica(self):
         if self.jogo_encerrado:
@@ -165,8 +177,7 @@ class JogoDaForca:
         self.dicas_restantes -= 1
 
         if self._checar_vitoria():
-            self.jogo_encerrado = True
-            return f"🎉 **Parabéns!** Você acertou: {self.palavra_secreta}", False
+            return self._encerrar_vitoria(), False
         return f"💡 Dica: a letra **{revelada}** existe na palavra!", False
 
     def desistir(self):
@@ -239,11 +250,11 @@ def _teclado_temas_forca():
     return InlineKeyboardMarkup(rows)
 
 
-def _criar_jogo_forca(user_id, nome, mid, modo, arquivo=None):
+def _criar_jogo_forca(user_id, nome, mid, modo, arquivo=None, chat_id=None):
     aparar_forca()
-    jogos_ativos.pop(user_id, None)
     jogo = JogoDaForca(arquivo, owner_id=user_id, owner_nome=nome, modo=modo)
     jogo.msg_id = mid
+    jogo.chat_id = chat_id
     jogos_ativos[user_id] = jogo
     return jogo
 
@@ -252,6 +263,8 @@ async def cmd_forca(update: Update, context: ContextTypes.DEFAULT_TYPE, query=No
     if query is None and not update.message:
         return
     user = query.from_user if query else update.effective_user
+    if not user:
+        return
     user_id = user.id
 
     ativo = jogos_ativos.get(user_id)
@@ -279,32 +292,38 @@ async def cmd_forca(update: Update, context: ContextTypes.DEFAULT_TYPE, query=No
             parse_mode="Markdown"
         )
         menus_forca[(m.chat.id, m.message_id)] = {'owner': user_id}
+        if len(menus_forca) > 200:
+            menus_forca.pop(next(iter(menus_forca)), None)
 
 
-def _jogo_da_mensagem(mid):
+def _jogo_da_mensagem(mid, chat_id):
     for j in jogos_ativos.values():
-        if j.msg_id == mid:
+        if j.msg_id == mid and j.chat_id == chat_id:
             return j
     return None
 
 
 async def callback_forca(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    if not query or not query.data:
+    if not query or not query.data or not query.message:
         return
     user_id = query.from_user.id
     data = query.data
     aparar_forca()
-    mid = query.message.message_id if query.message else None
+    mid = query.message.message_id
+    chat_id = query.message.chat.id
 
     if data == "lobby":
-        alvo_lb = _jogo_da_mensagem(mid)
+        alvo_lb = _jogo_da_mensagem(mid, chat_id)
+        if alvo_lb is None or not alvo_lb.jogo_encerrado:
+            await query.answer("Use /jogar para abrir o lobby.")
+            return
         if alvo_lb is not None and user_id != alvo_lb.owner_id:
             await query.answer("Só quem chamou pode voltar ao lobby.", show_alert=True)
             return
-        from lobby import texto_lobby, teclado_lobby
-        await query.edit_message_text(
-            texto_lobby(), reply_markup=teclado_lobby(), parse_mode='Markdown')
+        from lobby import voltar_lobby
+        jogos_ativos.pop(user_id, None)
+        await voltar_lobby(query, user_id)
         await query.answer()
         return
 
@@ -312,6 +331,19 @@ async def callback_forca(update: Update, context: ContextTypes.DEFAULT_TYPE):
         key = (query.message.chat.id, mid) if query.message else None
         rec = menus_forca.get(key) if key else None
         dono = rec.get('owner') if isinstance(rec, dict) else rec
+        if dono is None:
+            await query.answer("Menu expirado. Use /jogar para abrir outro.", show_alert=True)
+            return
+        if user_id != dono:
+            await query.answer("Só quem chamou pode usar este menu.", show_alert=True)
+            return
+        if data == 'f_tback':
+            rec.pop('modo', None)
+            await query.edit_message_text(
+                _texto_menu_forca(_safe_nome(query.from_user.first_name)),
+                reply_markup=_teclado_menu_forca(), parse_mode='Markdown')
+            await query.answer()
+            return
         if data in ('f_solo', 'f_vs'):
             if dono is not None and user_id != dono:
                 await query.answer("Só quem chamou escolhe o modo.", show_alert=True)
@@ -342,14 +374,14 @@ async def callback_forca(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await query.answer("Continue seu jogo em andamento!", show_alert=True)
                 return
             modo = rec.get('modo', 'solo') if isinstance(rec, dict) else 'solo'
-            menus_forca.pop(key, None)
             try:
                 jogo = _criar_jogo_forca(
                     user_id, _safe_nome(query.from_user.first_name), mid,
-                    modo, TEMAS[ch][1])
+                    modo, TEMAS[ch][1], chat_id=chat_id)
             except Exception as e:
                 await query.answer(f"❌ Erro ao carregar palavras: {e}", show_alert=True)
                 return
+            menus_forca.pop(key, None)
             await query.edit_message_text(
                 jogo._status_jogo(),
                 reply_markup=jogo.get_keyboard(),
@@ -382,14 +414,19 @@ async def callback_forca(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await query.answer("Só quem chamou pode voltar ao lobby.", show_alert=True)
                 return
         menus_forca.pop(key, None)
-        from lobby import texto_lobby, teclado_lobby
-        await query.edit_message_text(
-            texto_lobby(), reply_markup=teclado_lobby(), parse_mode='Markdown')
+        from lobby import voltar_lobby
+        await voltar_lobby(query, user_id)
         await query.answer()
         return
 
     if data == "novo_jogo":
-        alvo = _jogo_da_mensagem(mid)
+        alvo = _jogo_da_mensagem(mid, chat_id)
+        if alvo is None:
+            await query.answer("Esse jogo expirou. Use /jogar para um novo.", show_alert=True)
+            return
+        if not alvo.jogo_encerrado:
+            await query.answer("Termine o jogo atual primeiro.")
+            return
         if alvo is not None and user_id != alvo.owner_id:
             await query.answer(
                 f"Esse jogo é de {alvo.owner_nome}! Use /jogar para o seu.",
@@ -406,6 +443,7 @@ async def callback_forca(update: Update, context: ContextTypes.DEFAULT_TYPE):
                            owner_nome=_safe_nome(query.from_user.first_name),
                            modo=alvo.modo if alvo is not None else 'solo')
         jogo.msg_id = mid
+        jogo.chat_id = chat_id
         jogos_ativos[user_id] = jogo
         await query.edit_message_text(
             jogo._status_jogo(),
@@ -415,11 +453,14 @@ async def callback_forca(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.answer()
         return
 
-    alvo = _jogo_da_mensagem(mid)
+    alvo = _jogo_da_mensagem(mid, chat_id)
     if alvo is None:
         await query.answer("Esse jogo expirou. Use /jogar para um novo.", show_alert=True)
         return
     jogo = alvo
+    if jogo.jogo_encerrado:
+        await query.answer("O jogo já terminou. Use Jogar Novamente.")
+        return
 
     if data == "desistir":
         if user_id != jogo.owner_id:
@@ -466,7 +507,10 @@ async def callback_forca(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
 
     elif data.startswith("letra_"):
-        letra = data.split("_")[1]
+        letra = data.removeprefix("letra_")
+        if len(letra) != 1 or letra not in jogo.letras_disponiveis:
+            await query.answer("Escolha uma letra de A a Z.")
+            return
 
         if jogo.modo == 'solo' and user_id != jogo.owner_id:
             await query.answer(

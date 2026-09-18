@@ -247,7 +247,8 @@ def _busca(board, lado, travada, prof, alfa, beta, eu, nos):
 
 
 def _jogada_bot(g):
-    board = g['board']
+    # A busca roda em outra thread e não deve alterar o tabuleiro visível.
+    board = g['board'][:]
     eu = 'w' if g.get('w_id') == 0 else 'b'
     passos = _gen_passos(board, eu, g.get('travada'))
     d = g.get('diff', 'normal')
@@ -410,9 +411,11 @@ async def cmd_damas(update: Update, context: ContextTypes.DEFAULT_TYPE, query=No
         return
     _limpar()
     user = query.from_user if query else update.effective_user
+    if not user:
+        return
     tok = _novo_token()
     jogos_damas[tok] = {
-        'w_id': user.id, 'w_nome': _safe(user.first_name),
+        'owner_id': user.id, 'w_id': user.id, 'w_nome': _safe(user.first_name),
         'b_id': None, 'b_nome': None,
         'board': _tabuleiro_novo(), 'turn': 'w',
         'sel': None, 'travada': None, 'sem_cap': 0,
@@ -429,7 +432,7 @@ async def cmd_damas(update: Update, context: ContextTypes.DEFAULT_TYPE, query=No
 
 async def callback_damas(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    if not query or not query.data:
+    if not query or not query.data or not query.message:
         return
     try:
         _, tok, act = query.data.split('_', 2)
@@ -453,7 +456,7 @@ async def callback_damas(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if g['status'] != 'menu':
             await query.answer("Modo já escolhido.")
             return
-        if uid != g['w_id']:
+        if uid != g['owner_id']:
             await query.answer("Só quem criou escolhe o modo.")
             return
         if act == 'mode_vs':
@@ -490,7 +493,7 @@ async def callback_damas(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if g['status'] not in ('lobby', 'menu') and not (solo and g['status'] == 'playing'):
             await query.answer("Esse jogo já terminou.")
             return
-        if uid != g['w_id']:
+        if uid != g['owner_id']:
             await query.answer("Só quem criou pode encerrar.")
             return
         jogos_damas.pop(tok, None)
@@ -502,6 +505,9 @@ async def callback_damas(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if act == 'placar':
+        if uid != g['owner_id'] or g['status'] != 'menu':
+            await query.answer("Abra o placar pelo menu do seu jogo.")
+            return
         await query.edit_message_text(
             _texto_placar(),
             reply_markup=InlineKeyboardMarkup([[
@@ -512,12 +518,10 @@ async def callback_damas(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if act == 'pback':
-        if g['status'] == 'menu':
-            await query.edit_message_text(_texto(g), reply_markup=_teclado(g, tok), parse_mode='Markdown')
-        else:
-            from lobby import texto_lobby, teclado_lobby
-            await query.edit_message_text(
-                texto_lobby(), reply_markup=teclado_lobby(), parse_mode='Markdown')
+        if uid != g['owner_id']:
+            await query.answer("Só quem chamou pode usar este menu.")
+            return
+        await query.edit_message_text(_texto(g), reply_markup=_teclado(g, tok), parse_mode='Markdown')
         await query.answer()
         return
 
@@ -525,12 +529,12 @@ async def callback_damas(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if g['status'] not in ('menu', 'lobby'):
             await query.answer("Esse menu já virou jogo.")
             return
-        if uid != g['w_id']:
+        if uid != g['owner_id']:
             await query.answer("Só quem chamou pode voltar ao lobby.")
             return
-        from lobby import texto_lobby, teclado_lobby
-        await query.edit_message_text(
-            texto_lobby(), reply_markup=teclado_lobby(), parse_mode='Markdown')
+        from lobby import voltar_lobby
+        jogos_damas.pop(tok, None)
+        await voltar_lobby(query, g['owner_id'])
         await query.answer()
         return
 
@@ -554,12 +558,15 @@ async def callback_damas(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if act == 'lobby':
-        if uid != g['w_id']:
+        if g['status'] != 'over':
+            await query.answer("Termine o jogo atual primeiro.")
+            return
+        if uid != g['owner_id']:
             await query.answer("Só quem chamou pode voltar ao lobby.")
             return
-        from lobby import texto_lobby, teclado_lobby
-        await query.edit_message_text(
-            texto_lobby(), reply_markup=teclado_lobby(), parse_mode='Markdown')
+        from lobby import voltar_lobby
+        jogos_damas.pop(tok, None)
+        await voltar_lobby(query, g['owner_id'])
         await query.answer()
         return
 

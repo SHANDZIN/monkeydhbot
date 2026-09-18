@@ -3,6 +3,7 @@ import time
 import asyncio
 import sqlite3
 import os
+import tempfile
 from telegram import Update
 from telegram.ext import ContextTypes
 from utils import moedas_texto, clima_chats, clima_texto, owner_id
@@ -56,7 +57,8 @@ async def contar_msg(update: Update, context: ContextTypes.DEFAULT_TYPE):
 def _top(chat_id, dias, limite=5):
     conn = _db()
     try:
-        desde = time.strftime('%Y-%m-%d', time.gmtime(time.time() - 3 * 3600 - dias * 86400))
+        desde = time.strftime('%Y-%m-%d', time.gmtime(
+            time.time() - 3 * 3600 - max(dias - 1, 0) * 86400))
         return conn.execute(
             "SELECT nome, SUM(qtd) FROM msgs WHERE chat_id=? AND dia>=? "
             "GROUP BY user_id ORDER BY SUM(qtd) DESC LIMIT ?",
@@ -124,6 +126,28 @@ _DESTINOS_DB = {
 }
 
 
+def _copiar_db(origem, destino, validar=False):
+    """Copia um snapshot consistente, incluindo transações já gravadas no WAL."""
+    from pathlib import Path
+
+    source = sqlite3.connect(Path(origem).resolve().as_uri() + "?mode=ro", uri=True,
+                             timeout=15)
+    try:
+        if validar:
+            if source.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+                raise ValueError("o arquivo não é um banco SQLite íntegro")
+            if not source.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' LIMIT 1").fetchone():
+                raise ValueError("o banco não contém tabelas")
+        target = sqlite3.connect(destino, timeout=15)
+        try:
+            source.backup(target)
+        finally:
+            target.close()
+    finally:
+        source.close()
+
+
 async def cmd_restaurar(update: Update, context: ContextTypes.DEFAULT_TYPE):
     owner = owner_id()
     if not update.effective_user or not owner or update.effective_user.id != owner:
@@ -141,7 +165,11 @@ async def cmd_restaurar(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         tg = await context.bot.get_file(doc.file_id)
         dest = os.path.join(BASE_ROT, pasta, doc.file_name) if pasta != "." else os.path.join(BASE_ROT, doc.file_name)
-        await tg.download_to_drive(dest)
+        # Só toca no banco ativo após baixar e validar o arquivo completo.
+        with tempfile.TemporaryDirectory(prefix="bot-restore-") as tmpdir:
+            backup = os.path.join(tmpdir, doc.file_name)
+            await tg.download_to_drive(backup)
+            await asyncio.to_thread(_copiar_db, backup, dest, True)
         await msg.reply_text(f"✅ `{doc.file_name}` restaurado. Reinicie com /reiniciar.")
     except Exception as e:
         await msg.reply_text(f"❌ Falha ao restaurar: {str(e)[:150]}")
@@ -199,15 +227,20 @@ async def limpeza_diaria():
 
 async def _exec_backup(bot, dest):
     files = [(p, os.path.basename(p)) for p in _db_files() if os.path.exists(p)]
+    enviados = 0
     for path, name in files:
         try:
-            with open(path, "rb") as f:
-                await bot.send_document(
-                    chat_id=dest, document=f, filename=name,
-                    caption=f"🗄️ backup {name} ({time.strftime('%Y-%m-%d')})")
+            with tempfile.TemporaryDirectory(prefix="bot-backup-") as tmpdir:
+                snapshot = os.path.join(tmpdir, name)
+                await asyncio.to_thread(_copiar_db, path, snapshot)
+                with open(snapshot, "rb") as f:
+                    await bot.send_document(
+                        chat_id=dest, document=f, filename=name,
+                        caption=f"🗄️ backup {name} ({time.strftime('%Y-%m-%d')})")
+            enviados += 1
         except Exception as e:
             print(f"backup: {name} falhou: {str(e)[:120]}")
-    return len(files)
+    return enviados
 
 
 async def cmd_backup(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -228,8 +261,12 @@ async def cmd_backup(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await msg.reply_text("❌ Nenhum .db encontrado.")
         return
     await msg.reply_text(f"📦 Enviando {len(files)} arquivo(s)...")
-    await _exec_backup(context.bot, dest)
-    if dest != chat.id:
+    enviados = await _exec_backup(context.bot, dest)
+    if enviados < len(files):
+        await msg.reply_text(
+            f"⚠️ Foram enviados {enviados} de {len(files)} arquivos. "
+            "Verifique se você já abriu o privado do bot com /start e tente novamente.")
+    elif dest != chat.id:
         await msg.reply_text("✅ Backup enviado no seu privado.")
 
 
@@ -436,8 +473,9 @@ async def rotina_loop(app):
                         except Exception:
                             pass
 
-            if len(enviados) > 50:
-                enviados.clear()
+            if len(enviados) > 200:
+                # poda dias antigos (clear geral duplicaria os posts de hoje)
+                enviados = {e for e in enviados if len(e) > 1 and e[1] == dia}
         except Exception as e:
             print(f"Erro rotina: {e}")
         await asyncio.sleep(30)

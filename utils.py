@@ -4,6 +4,7 @@ import re
 import sqlite3
 from telegram import Update
 from telegram.ext import ContextTypes
+from telegram.helpers import escape_markdown
 
 BASE_UTILS = os.path.dirname(os.path.abspath(__file__))
 DB_CLIMA = os.path.join(BASE_UTILS, "clima.db")
@@ -100,6 +101,7 @@ async def clima_texto(cidade):
             palavras = cidade.split()
             cands = [" ".join(palavras[:i]) for i in range(len(palavras), 0, -1)]
             loc = None
+            estrangeiro = None
             for q in cands:
                 try:
                     g = await client.get(
@@ -111,11 +113,15 @@ async def clima_texto(cidade):
                     if br:
                         loc = br[0]
                         break
-                    if res and len(q.split()) == 1:
-                        loc = res[0]
+                    # guarda o 1º estrangeiro da busca COMPLETA: aceitar o de um
+                    # pedaço encurtado ("New" de "New York") devolve cidade errada
+                    if res and estrangeiro is None and q == cands[0]:
+                        estrangeiro = res[0]
                         break
                 except Exception:
                     continue
+            if loc is None:
+                loc = estrangeiro
             if loc is None:
                 return None
             f = await client.get(
@@ -130,7 +136,7 @@ async def clima_texto(cidade):
         adm = loc.get("admin1")
         onde = f"{nome} ({adm})" if adm and adm != nome else nome
         return (
-            f"{emoji} **{onde} agora**\n\n"
+            f"{emoji} *{escape_markdown(onde)} agora*\n\n"
             f"🌡️ {cur.get('temperature_2m', '?')}°C "
             f"(sensação {cur.get('apparent_temperature', '?')}°C)\n"
             f"☁️ {desc}\n"
@@ -158,7 +164,7 @@ async def cmd_clima(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         clima_set(update.effective_chat.id, cidade)
         await update.message.reply_text(
-            f"⛅ Clima automático ligado para **{cidade}** (07:30, 13:30, 19:30). `/clima off` desliga.",
+            f"⛅ Clima automático ligado para *{escape_markdown(cidade)}* (07:30, 13:30, 19:30). `/clima off` desliga.",
             parse_mode='Markdown')
         return
     if context.args[0].lower() == 'off':

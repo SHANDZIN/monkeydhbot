@@ -35,17 +35,21 @@ def teclado_lobby():
 
 async def callback_lobby(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    if not query or not query.data:
+    if not query or not query.data or not query.message:
         return
     act = query.data[3:] if query.data.startswith('lb_') else ''
     uid = query.from_user.id
     key = (query.message.chat.id, query.message.message_id) if query.message else None
     dono = donos_lobby.get(key) if key else None
-    if dono is not None and uid != dono:
+    if dono is None:
+        await query.answer("Lobby expirado. Use /jogar para abrir outro.", show_alert=True)
+        return
+    if uid != dono:
         await query.answer("Só quem chamou pode usar este lobby.")
         return
 
     if act == 'close':
+        donos_lobby.pop(key, None)
         try:
             await query.message.delete()
         except Exception:
@@ -83,3 +87,13 @@ async def callback_lobby(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.answer()
     except Exception:
         pass
+
+
+async def voltar_lobby(query, owner_id):
+    """Preserva o dono ao voltar de um jogo aberto por comando ou pelo lobby."""
+    key = (query.message.chat.id, query.message.message_id)
+    donos_lobby[key] = owner_id
+    if len(donos_lobby) > 200:
+        donos_lobby.pop(next(iter(donos_lobby)), None)
+    await query.edit_message_text(
+        texto_lobby(), reply_markup=teclado_lobby(), parse_mode='Markdown')

@@ -138,6 +138,8 @@ async def cmd_memoria(update: Update, context: ContextTypes.DEFAULT_TYPE, query=
         return
     _limpar()
     user = query.from_user if query else update.effective_user
+    if not user:
+        return
     tok = _novo_token()
     jogos_mem[tok] = {
         'uid': user.id, 'nome': _safe(user.first_name),
@@ -160,13 +162,14 @@ def _iniciar(g):
     g['fechar'] = ()
     g['jogadas'] = 0
     g['inicio'] = time.time()
+    g['criado_em'] = g['inicio']
     g['status'] = 'playing'
     g['resultado'] = ''
 
 
 async def callback_memoria(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    if not query or not query.data:
+    if not query or not query.data or not query.message:
         return
     try:
         _, tok, act = query.data.split('_', 2)
@@ -190,12 +193,18 @@ async def callback_memoria(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if uid != g['uid']:
             await query.answer("Só quem chamou pode jogar.")
             return
+        if g['status'] not in ('menu', 'over'):
+            await query.answer("O jogo já começou.")
+            return
         _iniciar(g)
         await query.edit_message_text(_texto(g), reply_markup=_teclado(g, tok), parse_mode='Markdown')
         await query.answer("Boa sorte! 🍀")
         return
 
     if act == 'placar':
+        if uid != g['uid'] or g['status'] != 'menu':
+            await query.answer("Abra o placar pelo menu do seu jogo.")
+            return
         await query.edit_message_text(
             _texto_placar(),
             reply_markup=InlineKeyboardMarkup([[
@@ -206,25 +215,23 @@ async def callback_memoria(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if act == 'pback':
-        if g['status'] == 'menu':
-            await query.edit_message_text(_texto(g), reply_markup=_teclado(g, tok), parse_mode='Markdown')
-        else:
-            from lobby import texto_lobby, teclado_lobby
-            await query.edit_message_text(
-                texto_lobby(), reply_markup=teclado_lobby(), parse_mode='Markdown')
+        if uid != g['uid']:
+            await query.answer("Só quem chamou pode usar este menu.")
+            return
+        await query.edit_message_text(_texto(g), reply_markup=_teclado(g, tok), parse_mode='Markdown')
         await query.answer()
         return
 
     if act == 'back':
-        if g['status'] not in ('menu', 'playing'):
+        if g['status'] != 'menu':
             await query.answer("Esse menu já virou jogo.")
             return
         if uid != g['uid']:
             await query.answer("Só quem chamou pode voltar ao lobby.")
             return
-        from lobby import texto_lobby, teclado_lobby
-        await query.edit_message_text(
-            texto_lobby(), reply_markup=teclado_lobby(), parse_mode='Markdown')
+        from lobby import voltar_lobby
+        jogos_mem.pop(tok, None)
+        await voltar_lobby(query, g['uid'])
         await query.answer()
         return
 
@@ -241,12 +248,15 @@ async def callback_memoria(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if act == 'lobby':
+        if g['status'] != 'over':
+            await query.answer("Termine o jogo atual primeiro.")
+            return
         if uid != g['uid']:
             await query.answer("Só quem chamou pode voltar ao lobby.")
             return
-        from lobby import texto_lobby, teclado_lobby
-        await query.edit_message_text(
-            texto_lobby(), reply_markup=teclado_lobby(), parse_mode='Markdown')
+        from lobby import voltar_lobby
+        jogos_mem.pop(tok, None)
+        await voltar_lobby(query, g['uid'])
         await query.answer()
         return
 
@@ -295,7 +305,7 @@ async def callback_memoria(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 async def _esconder():
                     await asyncio.sleep(1.2)
                     try:
-                        if g.get('status') != 'playing' or g.get('fechar') != par:
+                        if jogos_mem.get(tok) is not g or g.get('status') != 'playing' or g.get('fechar') != par:
                             return
                         for p in par:
                             if p in g['abertas']:

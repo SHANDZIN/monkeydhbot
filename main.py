@@ -25,7 +25,7 @@ from games.memoria import callback_memoria
 from games.minas import callback_minas
 from lobby import cmd_jogar, callback_lobby
 from media.youtube import cmd_yt, youtube_button_handler, YOUTUBE_API_KEY, api_selftest
-from media.downloader import download_worker, user_flood_map, cookies_status, find_cookies, N_DL_WORKERS, MAX_WORKERS, cookies_doc_handler
+from media.downloader import download_worker, user_flood_map, cookies_status, find_cookies, N_DL_WORKERS, MAX_WORKERS, cookies_doc_handler, cmd_limparcookies
 from media.autodl import auto_dl
 from rotina import contar_msg, rotina_loop, cmd_backup, limpeza_diaria, cmd_restart, cmd_atualizar, cmd_restaurar
 from utils import cmd_dolar, cmd_clima, cmd_speed, cmd_specs
@@ -63,10 +63,11 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 async def on_startup(app):
+    tasks = app.bot_data.setdefault("_background_tasks", [])
     for _ in range(N_DL_WORKERS):
-        app.create_task(download_worker())
-    app.create_task(system_maintenance())
-    app.create_task(rotina_loop(app))
+        tasks.append(app.create_task(download_worker()))
+    tasks.append(app.create_task(system_maintenance()))
+    tasks.append(app.create_task(rotina_loop(app)))
     try:
         rp = os.path.join(BASE_DIR, ".restart.json")
         if os.path.exists(rp):
@@ -81,6 +82,15 @@ async def on_startup(app):
         print(f"aviso restart: {e}")
     if YOUTUBE_API_KEY:
         await api_selftest()
+
+async def on_shutdown(app):
+    # Tarefas criadas no post_init não são aguardadas por Application.stop().
+    tasks = app.bot_data.pop("_background_tasks", [])
+    for task in tasks:
+        task.cancel()
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+
 
 async def on_error(update, context):
     err = str(context.error)
@@ -114,6 +124,8 @@ def main():
         .connect_timeout(30)
         .read_timeout(30)
         .post_init(on_startup)
+        .post_stop(on_shutdown)
+        .post_shutdown(on_shutdown)
     )
 
     use_local = os.getenv("USE_LOCAL_API", "false").lower() == "true"
@@ -146,6 +158,7 @@ def main():
     app.add_handler(CommandHandler("restaurar", cmd_restaurar))
     app.add_handler(CommandHandler("reiniciar", cmd_restart))
     app.add_handler(CommandHandler("atualizar", cmd_atualizar))
+    app.add_handler(CommandHandler("limparcookies", cmd_limparcookies))
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CallbackQueryHandler(help_callback, pattern=r"^help_"))

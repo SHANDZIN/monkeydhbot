@@ -34,6 +34,18 @@ def _sweep_searches(user_data):
         user_data.pop(k, None)
 
 
+def _thumbnail_url(item):
+    for thumb in reversed(item.get('thumbnails') or []):
+        if isinstance(thumb, dict) and thumb.get('url'):
+            return thumb['url']
+    if item.get('thumbnail'):
+        return item['thumbnail']
+    vid = item.get('id') or ''
+    if re.fullmatch(r'[A-Za-z0-9_-]{11}', vid):
+        return f'https://i.ytimg.com/vi/{vid}/hqdefault.jpg'
+    return None
+
+
 async def yt_search_ydl(target):
     loop = asyncio.get_running_loop()
 
@@ -123,7 +135,7 @@ async def cmd_yt(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         if query.startswith("http"):
             info = await yt_search_ydl(query)
-            results = info.get('entries', [info])
+            results = (info or {}).get('entries') or [info]
             used_query = query
         else:
             variants = [query]
@@ -142,11 +154,11 @@ async def cmd_yt(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         except Exception as e_api:
                             print(f"Data API falhou ({str(e_api)[:150]}), caindo p/ yt-dlp...")
                             info = await yt_search_ydl(f"ytsearch20:{q}")
-                            cand = info.get('entries', [])
+                            cand = (info or {}).get('entries') or []
                     else:
                         info = await yt_search_ydl(f"ytsearch20:{q}")
-                        cand = info.get('entries', [])
-                    cand = [r for r in cand if r and r.get('id')]
+                        cand = (info or {}).get('entries') or []
+                    cand = [r for r in cand if isinstance(r, dict) and r.get('id')]
                     if cand:
                         results = cand
                         used_query = q
@@ -159,7 +171,7 @@ async def cmd_yt(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if not results and last_search_err is not None:
                 raise last_search_err
 
-        results = [r for r in results if r and r.get('id')]
+        results = [r for r in results if isinstance(r, dict) and r.get('id')]
         for r in results:
             if isinstance(r, dict):
                 if r.get('title'):
@@ -181,19 +193,19 @@ async def cmd_yt(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         await status.delete()
         item = results[0]
-        thumbs = item.get('thumbnails') or [{}]
-        thumb_url = thumbs[-1].get('url', "") if thumbs else ""
-        if not thumb_url and item.get('id'):
-            thumb_url = f"https://i.ytimg.com/vi/{item.get('id')}/hqdefault.jpg"
+        thumb_url = _thumbnail_url(item)
         caption = f"🎵 **{md_esc((item.get('title') or 'Sem título')[:200])}**\n👤 {md_esc(item.get('uploader', 'Desconhecido'))}"
         if not query.startswith("http") and used_query != query:
-            caption += f"\n🔎 Nada para \"{query[:60]}\", mostrando \"{used_query}\""
-        await update.message.reply_photo(
-            photo=thumb_url,
-            caption=caption,
-            reply_markup=get_slide_keyboard(0, len(results), sid),
-            parse_mode='Markdown'
-        )
+            caption += f"\n🔎 Nada para \"{md_esc(query[:60])}\", mostrando \"{md_esc(used_query)}\""
+        kb = get_slide_keyboard(0, len(results), sid)
+        if thumb_url:
+            try:
+                await update.message.reply_photo(
+                    photo=thumb_url, caption=caption, reply_markup=kb, parse_mode='Markdown')
+                return
+            except Exception:
+                pass
+        await update.message.reply_text(caption, reply_markup=kb, parse_mode='Markdown')
     except Exception as e:
         err = str(e)[:600]
         print(f"Erro busca: {err}")
@@ -224,7 +236,7 @@ async def cmd_yt(update: Update, context: ContextTypes.DEFAULT_TYPE):
         elif "wrong type" in low:
             await _responder_erro("❌ Não encontrado.")
         else:
-            await _responder_erro(f"❌ Erro na busca: `{err[:300]}`", com_markdown=True)
+            await _responder_erro(f"❌ Erro na busca: `{md_esc(err[:300])}`", com_markdown=True)
 
 
 def get_slide_keyboard(index, total, sid, state="main"):
@@ -272,6 +284,7 @@ async def youtube_button_handler(update: Update, context: ContextTypes.DEFAULT_T
         tup = entry['job']
         try:
             download_queue._queue.remove(tup)
+            download_queue.task_done()
             active_downloads.discard((tup[2], tup[4]))
             await edit_status(tup[3], "❌ Download cancelado por você.")
             await query.answer("Download cancelado.")
@@ -330,14 +343,24 @@ async def youtube_button_handler(update: Update, context: ContextTypes.DEFAULT_T
 
     try:
         if action in ['nav', 'back']:
-            thumbs = item.get('thumbnails') or [{}]
-            t_url = thumbs[-1].get('url', "") if thumbs else ""
-            if not t_url and vid:
-                t_url = f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg"
-            media = InputMediaPhoto(t_url or "https://i.ytimg.com/vi/placeholder/hqdefault.jpg",
-                                    caption=f"🎵 **{md_esc((item.get('title') or 'Sem título')[:200])}**\n👤 {md_esc(item.get('uploader', 'Desconhecido'))}",
-                                    parse_mode='Markdown')
-            await query.edit_message_media(media, reply_markup=get_slide_keyboard(index, len(results), sid, "main"))
+            t_url = _thumbnail_url(item)
+            caption = (f"🎵 **{md_esc((item.get('title') or 'Sem título')[:200])}**\n"
+                       f"👤 {md_esc(item.get('uploader', 'Desconhecido'))}")
+            keyboard = get_slide_keyboard(index, len(results), sid, "main")
+            if getattr(query.message, 'photo', None):
+                if t_url:
+                    media = InputMediaPhoto(t_url, caption=caption, parse_mode='Markdown')
+                    try:
+                        await query.edit_message_media(media, reply_markup=keyboard)
+                    except Exception:
+                        await query.edit_message_caption(
+                            caption, reply_markup=keyboard, parse_mode='Markdown')
+                else:
+                    await query.edit_message_caption(
+                        caption, reply_markup=keyboard, parse_mode='Markdown')
+            else:
+                await query.edit_message_text(
+                    caption, reply_markup=keyboard, parse_mode='Markdown')
 
         elif action == 'ask_v':
             await query.edit_message_reply_markup(get_slide_keyboard(index, len(results), sid, "video_res"))

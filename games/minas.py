@@ -93,7 +93,7 @@ def _texto_placar():
     linhas = ["🏆 **Minado — Top 5** _(menor tempo)_\n"]
     for i, (nome, segundos) in enumerate(rows, 1):
         medal = {1: '🥇', 2: '🥈', 3: '🥉'}.get(i, f"{i}.")
-        linhas.append(f"{medal} {nome} — {segs_fmt(segundos)}")
+        linhas.append(f"{medal} {nome} — {_segs_fmt(segundos)}")
     return "\n".join(linhas)
 
 
@@ -112,7 +112,7 @@ def _texto(g):
     if g['status'] == 'over':
         return g['resultado']
     return (f"💣 **Campo Minado**\n"
-            f"👤 {g['nome']} • 🚩 {len(g['flags'])}/{NMINAS} • ⏱️ {segs_fmt(_tempo(g))}")
+            f"👤 {g['nome']} • 🚩 {len(g['flags'])}/{NMINAS} • ⏱️ {_segs_fmt(_tempo(g))}")
 
 
 def _rotulo(g, pos):
@@ -164,6 +164,8 @@ async def cmd_minas(update: Update, context: ContextTypes.DEFAULT_TYPE, query=No
         return
     _limpar()
     user = query.from_user if query else update.effective_user
+    if not user:
+        return
     tok = _novo_token()
     jogos_minas[tok] = {
         'uid': user.id, 'nome': _safe(user.first_name),
@@ -184,6 +186,7 @@ def _iniciar(g):
     g['flags'] = set()
     g['flag'] = False
     g['inicio'] = time.time()
+    g['criado_em'] = g['inicio']
     g['status'] = 'playing'
     g['resultado'] = ''
 
@@ -200,7 +203,7 @@ def _revelar(g, pos, ver):
 
 async def callback_minas(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    if not query or not query.data:
+    if not query or not query.data or not query.message:
         return
     try:
         _, tok, act = query.data.split('_', 2)
@@ -224,12 +227,18 @@ async def callback_minas(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if uid != g['uid']:
             await query.answer("Só quem chamou pode jogar.")
             return
+        if g['status'] not in ('menu', 'over'):
+            await query.answer("O jogo já começou.")
+            return
         _iniciar(g)
         await query.edit_message_text(_texto(g), reply_markup=_teclado(g, tok), parse_mode='Markdown')
         await query.answer("Boa sorte! 🍀")
         return
 
     if act == 'placar':
+        if uid != g['uid'] or g['status'] != 'menu':
+            await query.answer("Abra o placar pelo menu do seu jogo.")
+            return
         await query.edit_message_text(
             _texto_placar(),
             reply_markup=InlineKeyboardMarkup([[
@@ -240,25 +249,23 @@ async def callback_minas(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if act == 'pback':
-        if g['status'] == 'menu':
-            await query.edit_message_text(_texto(g), reply_markup=_teclado(g, tok), parse_mode='Markdown')
-        else:
-            from lobby import texto_lobby, teclado_lobby
-            await query.edit_message_text(
-                texto_lobby(), reply_markup=teclado_lobby(), parse_mode='Markdown')
+        if uid != g['uid']:
+            await query.answer("Só quem chamou pode usar este menu.")
+            return
+        await query.edit_message_text(_texto(g), reply_markup=_teclado(g, tok), parse_mode='Markdown')
         await query.answer()
         return
 
     if act == 'back':
-        if g['status'] not in ('menu', 'playing'):
+        if g['status'] != 'menu':
             await query.answer("Esse menu já virou jogo.")
             return
         if uid != g['uid']:
             await query.answer("Só quem chamou pode voltar ao lobby.")
             return
-        from lobby import texto_lobby, teclado_lobby
-        await query.edit_message_text(
-            texto_lobby(), reply_markup=teclado_lobby(), parse_mode='Markdown')
+        from lobby import voltar_lobby
+        jogos_minas.pop(tok, None)
+        await voltar_lobby(query, g['uid'])
         await query.answer()
         return
 
@@ -275,12 +282,15 @@ async def callback_minas(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if act == 'lobby':
+        if g['status'] != 'over':
+            await query.answer("Termine o jogo atual primeiro.")
+            return
         if uid != g['uid']:
             await query.answer("Só quem chamou pode voltar ao lobby.")
             return
-        from lobby import texto_lobby, teclado_lobby
-        await query.edit_message_text(
-            texto_lobby(), reply_markup=teclado_lobby(), parse_mode='Markdown')
+        from lobby import voltar_lobby
+        jogos_minas.pop(tok, None)
+        await voltar_lobby(query, g['uid'])
         await query.answer()
         return
 
@@ -311,9 +321,6 @@ async def callback_minas(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not 0 <= pos < TAM * TAM:
             await query.answer()
             return
-        if g['minas'] is None:
-            _plantar(g, pos)
-            g['inicio'] = time.time()
         if g['flag']:
             if pos not in g['abertas']:
                 if pos in g['flags']:
@@ -329,12 +336,15 @@ async def callback_minas(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if pos in g['abertas'] or pos in g['flags']:
             await query.answer()
             return
+        if g['minas'] is None:
+            _plantar(g, pos)
+            g['inicio'] = time.time()
         if pos in g['minas']:
             g['abertas'].add(pos)
             segs = _tempo(g)
             g['status'] = 'over'
             g['resultado'] = (f"💥 **BOOM!**\n"
-                              f"👤 {g['nome']} • ⏱️ {segs_fmt(segs)}")
+                              f"👤 {g['nome']} • ⏱️ {_segs_fmt(segs)}")
             await query.edit_message_text(_texto(g), reply_markup=_teclado(g, tok), parse_mode='Markdown')
             await query.answer("💥 Explodiu!", show_alert=True)
             return
@@ -344,7 +354,7 @@ async def callback_minas(update: Update, context: ContextTypes.DEFAULT_TYPE):
             rec = _salva_recorde(uid, g['nome'], segs)
             g['status'] = 'over'
             g['resultado'] = (f"🏆 **Campo limpo!**\n"
-                              f"👤 {g['nome']} • ⏱️ {segs_fmt(segs)}\n"
+                              f"👤 {g['nome']} • ⏱️ {_segs_fmt(segs)}\n"
                               + ("🏆 **Novo recorde!**" if rec else ""))
         await query.edit_message_text(_texto(g), reply_markup=_teclado(g, tok), parse_mode='Markdown')
         await query.answer()

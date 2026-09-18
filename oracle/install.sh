@@ -32,8 +32,8 @@ if ! command -v deno >/dev/null; then
     || echo "AVISO: Deno falhou — vídeos com challenge EJS podem falhar"
 fi
 deno --version || true
-ffmpeg -version | head -1
-aria2c --version | head -1
+ffmpeg -version | sed -n '1p'
+aria2c --version | sed -n '1p'
 
 echo "== [3/7] venv + dependências Python (sem cache p/ economizar disco) =="
 export PYTHONDONTWRITEBYTECODE=1

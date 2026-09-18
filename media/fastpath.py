@@ -10,6 +10,7 @@ Estratégia, nesta ordem:
 3. Fallback: retorna False e o caller usa a fila lenta (yt-dlp download).
 """
 import asyncio
+import json
 import os
 import sqlite3
 import time
@@ -46,6 +47,11 @@ def get_cached(url):
         file_id, kind, ts = row
         if time.time() - (ts or 0) > CACHE_TTL:
             return None
+        if kind == 'photo_album':
+            file_id = json.loads(file_id)
+            if (not isinstance(file_id, list) or not 2 <= len(file_id) <= 10
+                    or not all(isinstance(fid, str) and fid for fid in file_id)):
+                return None
         return file_id, kind
     except Exception:
         return None
@@ -53,6 +59,8 @@ def get_cached(url):
 
 def set_cached(url, file_id, kind="video"):
     try:
+        if kind == 'photo_album':
+            file_id = json.dumps(file_id)
         conn = _db()
         try:
             # limpa expirados junto
@@ -202,51 +210,31 @@ def _looks_like_image(u):
 
 async def try_fast_send(msg, url):
     """Tenta enviar sem baixar. Retorna True se resolveu (cache ou URL direta)."""
+    from telegram import InputMediaPhoto
     from telegram.constants import ParseMode
+    from media.downloader import send_with_retry
+
+    async def send(factory, what):
+        return await send_with_retry(factory, msg.chat_id, what)
 
     cached = get_cached(url)
-    if cached:
+    if cached and cached[1] in ('photo', 'photo_album', 'video'):
         file_id, kind = cached
         try:
             if kind == "photo":
-                await msg.reply_photo(photo=file_id)
-            elif kind == "audio":
-                await msg.reply_audio(audio=file_id)
+                await send(lambda: msg.reply_photo(photo=file_id), 'reenvio foto')
+            elif kind == "photo_album":
+                await send(lambda: msg.reply_media_group(
+                    media=[InputMediaPhoto(media=fid) for fid in file_id]), 'reenvio álbum')
             else:
-                await msg.reply_video(video=file_id, supports_streaming=True)
+                await send(lambda: msg.reply_video(video=file_id, supports_streaming=True),
+                           'reenvio vídeo')
             return True
         except Exception:
             pass
 
-    # posts de FOTO (yt-dlp não entrega foto no insta/X): Telegram puxa a URL
-    # sozinho — instantâneo, sem download no bot. Falhou? cai p/ o fluxo lento.
-    try:
-        from media.downloader import fetch_post_images
-        img_urls = await fetch_post_images(url, limit=10)
-    except Exception:
-        img_urls = None
-    if img_urls:
-        try:
-            if len(img_urls) == 1:
-                sent = await msg.reply_photo(photo=img_urls[0])
-                try:
-                    if getattr(sent, 'photo', None):
-                        set_cached(url, sent.photo[-1].file_id, 'photo')
-                except Exception:
-                    pass
-            else:
-                from telegram import InputMediaPhoto
-                ms = await msg.reply_media_group(
-                    media=[InputMediaPhoto(media=u) for u in img_urls[:10]])
-                try:
-                    if ms and getattr(ms[0], 'photo', None):
-                        set_cached(url, ms[0].photo[-1].file_id, 'photo')
-                except Exception:
-                    pass
-            return True
-        except Exception:
-            pass
-
+    # og:image também é a capa de um vídeo. Fotos sem URL direta seguem
+    # para o worker, que só usa esse fallback após identificar um post de fotos.
     cookiefile = None
     for p in (os.path.join(BASE, "cookies.txt"),
               os.path.normpath(os.path.join(BASE, "..", "cookies.txt"))):
@@ -259,7 +247,7 @@ async def try_fast_send(msg, url):
         return False
     if _looks_like_image(direct):
         try:
-            sent = await msg.reply_photo(photo=direct)
+            sent = await send(lambda: msg.reply_photo(photo=direct), 'envio foto')
             try:
                 if getattr(sent, 'photo', None):
                     set_cached(url, sent.photo[-1].file_id, 'photo')
@@ -273,10 +261,9 @@ async def try_fast_send(msg, url):
     except Exception:
         pass
     try:
-        sent = await msg.reply_video(
+        sent = await send(lambda: msg.reply_video(
             video=direct, supports_streaming=True,
-            parse_mode=ParseMode.HTML,
-        )
+            parse_mode=ParseMode.HTML), 'envio vídeo')
         try:
             vid = sent.video.file_id if getattr(sent, "video", None) else None
             if vid:

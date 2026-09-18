@@ -224,17 +224,23 @@ async def cookies_doc_handler(update, context):
             return
 
         dest = find_cookies()
-        # mescla com o atual: cookies do youtube + instagram convivem no mesmo arquivo
+        # mescla com o atual: cookies do youtube + instagram convivem no mesmo arquivo.
+        # expirados são podados a cada merge, então o arquivo não cresce sem limite.
+        agora = int(time.time())
         try:
-            jar = http.cookiejar.MozillaCookieJar(dest)
+            velhos = []
             if os.path.exists(dest):
                 try:
-                    jar.load(ignore_discard=True, ignore_expires=True)
+                    jar_old = http.cookiejar.MozillaCookieJar(dest)
+                    jar_old.load(ignore_discard=True, ignore_expires=True)
+                    velhos = list(jar_old)
                 except Exception:
                     pass
-            for c in all_c:
+            jar = http.cookiejar.MozillaCookieJar(dest)
+            for c in velhos + all_c:
                 try:
-                    jar.set_cookie(c)
+                    if _cookie_vivo(c, agora):
+                        jar.set_cookie(c)
                 except Exception:
                     pass
             if os.path.exists(dest):
@@ -253,17 +259,59 @@ async def cookies_doc_handler(update, context):
             return
         _cookies_cache.clear()
         total, yt, ig = _count_cookies(dest) or (0, 0, 0)
+        podados = len(velhos) + len(all_c) - total
         warn = ""
         if yt == 0:
             warn += "\n⚠️ NENHUM cookie do youtube — exporte com youtube.com aberto e logado."
         if ig == 0:
             warn += "\nℹ️ Sem cookies do instagram — posts/fotos privados do insta podem falhar."
+        extra = f" ({podados} expirados removidos)" if podados > 0 else ""
         await status.edit_text(
-            f"✅ cookies.txt atualizado ({total} cookies: {yt} youtube, {ig} instagram).{warn}\n"
+            f"✅ cookies.txt atualizado ({total} cookies: {yt} youtube, {ig} instagram).{extra}{warn}\n"
             f"Mesclado com os anteriores, vale na hora, sem reiniciar.")
     except Exception as e:
         await status.edit_text(
             f"❌ Cookies inválidos (`{str(e)[:120]}`). Precisa ser Netscape, não JSON.")
+
+
+async def cmd_limparcookies(update, context):
+    """Apaga cookies.txt (+ backups .bak) e limpa o cache. Só o dono."""
+    msg = update.message
+    if not msg:
+        return
+    try:
+        owner = int(os.getenv("OWNER_ID") or os.getenv("ADMIN_ID") or 0)
+    except (ValueError, TypeError):
+        owner = 0
+    if not update.effective_user or not owner or update.effective_user.id != owner:
+        await msg.reply_text("🔒 Somente o dono pode limpar os cookies (OWNER_ID no .env).")
+        return
+    dest = find_cookies()
+    d = os.path.dirname(dest) or "."
+    prefix = os.path.basename(dest)
+    try:
+        nomes = os.listdir(d)
+    except Exception:
+        nomes = []
+    antes = _count_cookies(dest)
+    removidos = 0
+    for f in [prefix] + sorted(x for x in nomes if x.startswith(prefix + ".bak.")):
+        p = os.path.join(d, f)
+        try:
+            if os.path.isfile(p):
+                os.unlink(p)
+                removidos += 1
+        except Exception:
+            pass
+    _cookies_cache.clear()
+    if removidos == 0:
+        await msg.reply_text("🍪 Já estava sem cookies.")
+        return
+    detalhe = f" ({antes[0]} cookies: {antes[1]} youtube, {antes[2]} instagram)" if antes else ""
+    await msg.reply_text(
+        f"🧹 Cookies apagados{detalhe} — {removidos} arquivo(s) removidos.\n"
+        f"Mande um `cookies.txt` novo no meu privado quando quiser.",
+        parse_mode='Markdown')
 
 
 def truncate_caption(text, limit=1024):
@@ -307,6 +355,19 @@ def _has_cmd(nome: str) -> bool:
 
 
 _cookies_cache = {}
+
+
+def _cookie_vivo(c, now=None):
+    """Cookie aproveitável? Descarta expirado e sem nome (lixo acumulado)."""
+    try:
+        if not (c.name or '').strip():
+            return False
+        exp = getattr(c, 'expires', None)
+        if exp and int(exp) < (now or int(time.time())):
+            return False
+    except Exception:
+        pass
+    return True
 
 
 def _count_cookies(path=None):
@@ -382,16 +443,32 @@ _TMP_BASE = _tmp_base()
 
 @functools.lru_cache(maxsize=1)
 def _has_impersonate() -> bool:
+    # não basta importar o curl_cffi: o yt-dlp só aceita as versões
+    # 0.5.10 e 0.10.x–0.16.x. Valida pelo próprio mapa de targets dele.
     try:
-        import curl_cffi  # noqa: F401
-        return True
-    except ImportError:
+        from yt_dlp.networking._curlcffi import CurlCFFIRH
+        from yt_dlp.networking.impersonate import ImpersonateTarget
+        want = ImpersonateTarget.from_str('chrome')
+        return any(want in t for t in CurlCFFIRH.supported_targets)
+    except Exception:
         return False
+
+
+_sem_impersonate = False
+
+
+def disable_impersonate():
+    """Kill-switch: desliga o impersonate no processo (curl_cffi incompatível)."""
+    global _sem_impersonate
+    _sem_impersonate = True
 
 
 def impersonate_opt() -> dict:
     """Impersonate do yt-dlp (via curl-cffi): Instagram exige p/ extração anônima/API."""
-    return {'impersonate': 'chrome'} if _has_impersonate() else {}
+    if _sem_impersonate or not _has_impersonate():
+        return {}
+    from yt_dlp.networking.impersonate import ImpersonateTarget
+    return {'impersonate': ImpersonateTarget.from_str('chrome')}
 
 
 def base_ydl_opts(extra=None) -> dict:
@@ -417,8 +494,7 @@ def base_ydl_opts(extra=None) -> dict:
         'js_runtimes': {'deno': {}, 'node': {}},
         'extractor_args': {'youtube': {'player_client': ['android', 'web', 'mweb', 'web_embedded']}},
     }
-    if _has_impersonate():
-        opts['impersonate'] = 'chrome'
+    opts.update(impersonate_opt())
     if os.path.exists(cp := find_cookies()):
         opts['cookiefile'] = cp
     if extra:
@@ -521,6 +597,50 @@ def _tem_encoder(nome):
         return False
 
 
+async def _run_ffmpeg(cmd, timeout):
+    process = await asyncio.create_subprocess_exec(
+        *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+    try:
+        stdout, stderr = await asyncio.wait_for(process.communicate(), timeout)
+    except (asyncio.CancelledError, TimeoutError):
+        try:
+            process.kill()
+        except ProcessLookupError:
+            pass
+        await process.communicate()
+        raise
+    if process.returncode:
+        raise subprocess.CalledProcessError(process.returncode, cmd, stdout, stderr)
+
+
+async def _extract_info_async(url, opts, download):
+    # Cancelar o Future não encerra a thread: espere a saída antes de apagar os arquivos.
+    stopped = _th.Event()
+    snapshot = dict(opts)
+
+    def check_cancel(_):
+        if stopped.is_set():
+            raise yt_dlp.utils.DownloadCancelled('Download cancelado')
+
+    snapshot['progress_hooks'] = [check_cancel, *snapshot.get('progress_hooks', [])]
+
+    def extract():
+        check_cancel(None)
+        with yt_dlp.YoutubeDL(snapshot) as ydl:
+            return ydl.extract_info(url, download=download)
+
+    future = asyncio.get_running_loop().run_in_executor(pool_dl, extract)
+    try:
+        return await asyncio.shield(future)
+    except asyncio.CancelledError:
+        stopped.set()
+        try:
+            await asyncio.shield(future)
+        except Exception:
+            pass
+        raise
+
+
 async def _comprimir(final_path, tmpdir, duracao):
     saida = os.path.join(tmpdir, "compactado.mp4")
     orc_mb = MAX_UPLOAD_MB - 3
@@ -541,8 +661,7 @@ async def _comprimir(final_path, tmpdir, duracao):
         cmd = ['ffmpeg', '-y', '-i', final_path] + cv + [
             '-movflags', '+faststart', '-c:a', 'aac', '-b:a', '128k', saida]
         try:
-            await asyncio.to_thread(subprocess.run, cmd,
-                                    check=True, capture_output=True, timeout=900)
+            await _run_ffmpeg(cmd, timeout=900)
             mb = os.path.getsize(saida) / (1024 * 1024) if os.path.exists(saida) else 0
             print(f"🗜️ comprimido ({cv[1]}): {mb:.1f}MB")
             if 0 < mb <= MAX_UPLOAD_MB:
@@ -583,6 +702,9 @@ def _is_photo_post_err(msg) -> bool:
 
 def _entry_has_video(entry) -> bool:
     try:
+        if ((entry or {}).get('vcodec') not in (None, 'none')
+                and ((entry or {}).get('url') or '').startswith('http')):
+            return True
         for f in (entry or {}).get('formats') or []:
             if ((f.get('vcodec') or 'none') != 'none'
                     and (f.get('url') or '').startswith('http')):
@@ -766,7 +888,7 @@ async def fetch_post_images(url, limit=10):
     except Exception:
         host = ''
     try:
-        if 'instagram.com' in host:
+        if host == 'instagram.com' or host.endswith('.instagram.com'):
             return await _insta_post_images(url, limit)
         if host in ('x.com', 'twitter.com') or host.endswith(('.x.com', '.twitter.com')):
             return await _x_post_images(url, limit)
@@ -790,7 +912,7 @@ async def _send_post_photos(context, chat_id, status_msg, title, url, urls, stop
         stop_action()
         return
 
-    with tempfile.TemporaryDirectory(dir=_TMP_BASE) as tmpdir:
+    with tempfile.TemporaryDirectory(prefix='bot-download-', dir=_TMP_BASE) as tmpdir:
         paths = []
         try:
             async with httpx.AsyncClient(timeout=25, follow_redirects=True,
@@ -869,8 +991,9 @@ async def _send_post_photos(context, chat_id, status_msg, title, url, urls, stop
                 print(f"📤 álbum enviado: {len(paths)} fotos")
                 try:
                     from media.fastpath import set_cached
-                    if ms and getattr(ms[0], 'photo', None):
-                        set_cached(url, ms[0].photo[-1].file_id, 'photo')
+                    ids = [m.photo[-1].file_id for m in ms if getattr(m, 'photo', None)]
+                    if len(ids) == len(paths):
+                        set_cached(url, ids, 'photo_album')
                 except Exception:
                     pass
             try:
@@ -879,7 +1002,7 @@ async def _send_post_photos(context, chat_id, status_msg, title, url, urls, stop
                 pass
         except Exception as e:
             print(f"Erro Upload foto: {e}")
-            await edit_status(status_msg, f"❌ Erro no envio das fotos: {str(e)[:300]}")
+            await edit_status(status_msg, f"❌ Erro no envio das fotos: {md_esc(str(e)[:300])}")
         finally:
             stop_action()
 
@@ -979,6 +1102,35 @@ def _id_youtube_ok(url):
     return len(m.group(1)) == 11
 
 
+def _downloaded_file(tmpdir, info):
+    """Só devolve mídia concluída; arquivos .part e fragmentos não são uploads."""
+    info = _first_entry(info) or {}
+    extensions = {'.mp4', '.mkv', '.webm', '.mov', '.avi', '.flv', '.m4v',
+                  '.m4a', '.mp3', '.aac', '.ogg', '.opus', '.wav', '.flac', '.wma', '.ts'}
+    candidates = []
+    ext = info.get('ext')
+    if ext:
+        candidates.append(os.path.join(tmpdir, f'media.{ext}'))
+    candidates.extend(info.get(key) for key in ('filepath', '_filename'))
+    candidates.extend(os.path.join(tmpdir, name) for name in sorted(os.listdir(tmpdir)))
+    root = os.path.realpath(tmpdir)
+    for path in candidates:
+        if not isinstance(path, str):
+            continue
+        path = os.path.realpath(path)
+        try:
+            if os.path.commonpath((root, path)) != root:
+                continue
+        except ValueError:
+            continue
+        name = os.path.basename(path)
+        if (os.path.splitext(name)[1].lower() in extensions
+                and not re.search(r'\.f[^.]+\.', name)
+                and os.path.isfile(path) and os.path.getsize(path) > 0):
+            return path
+    return None
+
+
 async def download_worker():
     while True:
         data = await download_queue.get()
@@ -990,7 +1142,7 @@ async def download_worker():
             active_downloads.discard((data[2], data[4]))
             for t, e in list(cancel_tokens.items()):
                 try:
-                    if e['job'][2] == data[2]:
+                    if e['job'] is data:
                         cancel_tokens.pop(t, None)
                 except Exception:
                     pass
@@ -998,6 +1150,18 @@ async def download_worker():
 
 
 async def process_download(update, context, url, status_msg, mode, resolution, title_hint):
+    stop_action = start_chat_action(
+        context.bot, update.effective_chat.id,
+        "upload_video" if mode == "video" else "upload_document")
+    try:
+        await _process_download(update, context, url, status_msg, mode, resolution,
+                                title_hint, stop_action)
+    finally:
+        stop_action()
+
+
+async def _process_download(update, context, url, status_msg, mode, resolution,
+                            title_hint, stop_action):
     chat_id = update.effective_chat.id
     t0 = time.time()
     t_conv = 0.0
@@ -1006,12 +1170,9 @@ async def process_download(update, context, url, status_msg, mode, resolution, t
         await edit_status(status_msg, "❌ Link do YouTube incompleto (ID cortado). Copie o link inteiro.")
         return
 
-    with tempfile.TemporaryDirectory(dir=_TMP_BASE) as tmpdir:
+    with tempfile.TemporaryDirectory(prefix='bot-download-', dir=_TMP_BASE) as tmpdir:
         loop = asyncio.get_running_loop()
         progress = DownloadProgressBar(loop, status_msg)
-        stop_action = start_chat_action(
-            context.bot, chat_id,
-            "upload_video" if mode == "video" else "upload_document")
 
         can_merge = has_ffmpeg()
         if mode == 'audio' or ('youtube.com' not in url and 'youtu.be' not in url):
@@ -1043,7 +1204,7 @@ async def process_download(update, context, url, status_msg, mode, resolution, t
             elif "max-filesize" in low or "larger than" in low:
                 msg += f"\nÁudio grande demais (>{MAX_UPLOAD_MB - 5}MB). Tente um vídeo mais curto."
             elif last_err:
-                msg += f"\n`{last_err[:200]}`"
+                msg += f"\n`{md_esc(last_err[:200])}`"
             try:
                 await edit_status(status_msg, msg)
             except Exception:
@@ -1064,16 +1225,17 @@ async def process_download(update, context, url, status_msg, mode, resolution, t
             # FASE 1 — extrai metadados SEM baixar (1x).
             for attempt in (1, 2):
                 try:
-                    snapshot = dict(base_ydl_opts())
-                    info = await loop.run_in_executor(
-                        pool_dl,
-                        lambda o=snapshot: yt_dlp.YoutubeDL(o).extract_info(url, download=False),
-                    )
+                    info = await _extract_info_async(url, base_ydl_opts(), download=False)
                     if info:
                         break
                 except Exception as e:
                     last_err = str(e)[:500]
                     print(f"Extração falhou (tent. {attempt}): {last_err[:150]}")
+                    if 'impersonate' in last_err.lower():
+                        # curl_cffi incompatível com o yt-dlp: desliga e segue sem
+                        disable_impersonate()
+                        print("⚠️ impersonate indisponível — extrações seguem sem ele")
+                        continue
                     await asyncio.sleep(2)
 
             if not info:
@@ -1132,8 +1294,7 @@ async def process_download(update, context, url, status_msg, mode, resolution, t
             'format': spec,
         })
         if mode == 'audio':
-            # teto que aborta mix longo antes de desperdiçar banda (sem fase 1);
-            # acompanha o limite (48MB normal, ~1900MB no LOCAL_API)
+            # teto (limite − 5MB) que aborta áudio longo antes de desperdiçar banda (sem fase 1)
             ydl_opts['max_filesize'] = (MAX_UPLOAD_MB - 5) * 1024 * 1024
 
         if has_aria2c() and os.getenv("USE_ARIA2", "1") == "1":
@@ -1146,11 +1307,7 @@ async def process_download(update, context, url, status_msg, mode, resolution, t
         dl_info = None
         for attempt in (1, 2):
             try:
-                snapshot = dict(ydl_opts)
-                dl_info = await loop.run_in_executor(
-                    pool_dl,
-                    lambda o=snapshot: yt_dlp.YoutubeDL(o).extract_info(url, download=True),
-                )
+                dl_info = await _extract_info_async(url, ydl_opts, download=True)
                 if dl_info:
                     downloaded = True
                     break
@@ -1161,6 +1318,10 @@ async def process_download(update, context, url, status_msg, mode, resolution, t
                     print(f"Format_id expirou, 2ª chance genérica: {ydl_opts['format']}")
                     continue
                 print(f"Download falhou (tent. {attempt}): {last_err[:150]}")
+                if 'impersonate' in last_err.lower():
+                    disable_impersonate()
+                    ydl_opts.pop('impersonate', None)
+                    continue
                 await asyncio.sleep(2)
 
         if not downloaded:
@@ -1182,7 +1343,7 @@ async def process_download(update, context, url, status_msg, mode, resolution, t
             print(f"📁 tmpdir: {[(f, f'{s:.2f}MB') for f, s in _files]}")
         except Exception as e:
             print(f"⚠️ log pós-download falhou: {e}")
-        temp_file = next((os.path.join(tmpdir, f) for f in os.listdir(tmpdir) if os.path.isfile(os.path.join(tmpdir, f))), None)
+        temp_file = _downloaded_file(tmpdir, dl_info)
         if not temp_file:
             await edit_status(status_msg, "❌ Download vazio (nada foi baixado).")
             stop_action()
@@ -1191,9 +1352,7 @@ async def process_download(update, context, url, status_msg, mode, resolution, t
         # falha explícita em vez de mandar arquivo quebrado sem som.
         _bad_ext = os.path.splitext(temp_file)[1].lower() in (
             '.mhtml', '.html', '.json', '.txt', '.xml')
-        _tiny_audio = (mode == 'audio'
-                       and os.path.getsize(temp_file) < 50 * 1024)
-        if _bad_ext or _tiny_audio:
+        if _bad_ext:
             print(f"⚠️ download inválido descartado: {temp_file} "
                   f"({os.path.getsize(temp_file)} bytes)")
             await edit_status(status_msg,
@@ -1235,7 +1394,7 @@ async def process_download(update, context, url, status_msg, mode, resolution, t
 
                 t0_conv = time.time()
                 try:
-                    subprocess.run(cmd, check=True, capture_output=True, timeout=120)
+                    await _run_ffmpeg(cmd, timeout=120)
                     if os.path.exists(final_mp3): final_path = final_mp3
                 except Exception as e:
                     print(f"ffmpeg falhou, enviando original: {e}")
@@ -1285,7 +1444,8 @@ async def process_download(update, context, url, status_msg, mode, resolution, t
                     # o arquivo (até ~1900MB no LOCAL_API) nunca vai inteiro p/ RAM
                     with ExitStack() as st:
                         f = st.enter_context(open(final_path, "rb"))
-                        audio_in = InputFile(f, filename=os.path.basename(final_path))
+                        audio_in = InputFile(f, filename=os.path.basename(final_path),
+                                             read_file_handle=False)
                         th_in = None
                         if has_thumb:
                             try:
@@ -1310,7 +1470,8 @@ async def process_download(update, context, url, status_msg, mode, resolution, t
                 async def _send_video():
                     with open(final_path, "rb") as f:
                         video_in = InputFile(
-                            f, filename=f"{safe_file_name(title)[:80] or 'video'}.mp4")
+                            f, filename=f"{safe_file_name(title)[:80] or 'video'}.mp4",
+                            read_file_handle=False)
                         return await context.bot.send_video(
                             chat_id=chat_id, video=video_in,
                             caption=base,
@@ -1337,6 +1498,6 @@ async def process_download(update, context, url, status_msg, mode, resolution, t
                 pass
         except Exception as e:
             print(f"Erro Upload: {e}")
-            await edit_status(status_msg, f"❌ Erro no envio: {str(e)[:300]}")
+            await edit_status(status_msg, f"❌ Erro no envio: {md_esc(str(e)[:300])}")
         finally:
             stop_action()

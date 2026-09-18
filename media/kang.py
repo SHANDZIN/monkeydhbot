@@ -94,10 +94,14 @@ def resize_static(raw: bytes) -> bytes:
     img = Image.open(io.BytesIO(raw)).convert("RGBA")
     w, h = img.size
     scale = min(512 / w, 512 / h)
-    img = img.resize((int(w * scale), int(h * scale)), Image.LANCZOS)
+    img = img.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.LANCZOS)
 
     out = io.BytesIO()
-    img.save(out, "WEBP", lossless=True, quality=95)
+    img.save(out, "WEBP", lossless=True)
+    if out.tell() > 450 * 1024:
+        # foto ruidosa: lossless estoura o teto de 512KB do Telegram → lossy
+        out = io.BytesIO()
+        img.save(out, "WEBP", quality=80, method=6)
     return out.getvalue()
 
 
@@ -311,13 +315,22 @@ async def _sync_user_packs(bot, user, me, pack_type: str, src=None):
             return None
         return (name, len(sts))
 
+    async def _with_source(packs):
+        # Um pack personalizado novo também pode ser aprendido quando já há
+        # outros packs conhecidos. Só o add confirma que pertence ao usuário.
+        if src and all(name != src for name, _count in packs):
+            source = await _check(src)
+            if source and source[1] < 120:
+                packs.append(source)
+        return packs
+
     valid = []
     if rows:
         checked = await asyncio.gather(*[_check(n) for n in rows], return_exceptions=True)
         valid = [c for c in checked if isinstance(c, tuple)]
 
     if valid:
-        return valid
+        return await _with_source(valid)
 
     # nada válido (db vazio ou só linhas mortas): redescobre em paralelo
     uname = _clean_username(getattr(user, "username", None))
@@ -343,22 +356,13 @@ async def _sync_user_packs(bot, user, me, pack_type: str, src=None):
         sts = getattr(s, "stickers", None) or []
         if len(sts) >= 120 or not _set_matches_type(s, pack_type):
             return None
-        save_pack(user.id, pack_type, name, len(sts))
+        # O nome pode ter pertencido a outro usuário antes de uma troca de
+        # username; só persista após add_sticker_to_set confirmar a posse.
         return (name, len(sts))
 
     found = await asyncio.gather(*[_probe(p) for p in uniq], return_exceptions=True)
     out = [f for f in found if isinstance(f, tuple)]
-    if src and src not in seen:
-        # origem da figurinha: valida mas não salva (dono só se prova no add)
-        try:
-            s = await bot.get_sticker_set(src)
-        except Exception:
-            s = None
-        if s is not None:
-            sts = getattr(s, "stickers", None) or []
-            if len(sts) < 120 and _set_matches_type(s, pack_type):
-                out.append((src, len(sts)))
-    return out
+    return await _with_source(out)
 
 
 async def _sticker_no_set(bot, set_name, file_unique_id):
@@ -533,7 +537,9 @@ async def cmd_kang(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.message
     bot = context.bot
 
-    if not msg or not msg.reply_to_message:
+    if not msg:
+        return
+    if not msg.reply_to_message:
         await msg.reply_text("❌ Responda uma figurinha, foto, gif ou vídeo com /kang")
         return
 
@@ -859,8 +865,10 @@ async def callback_kang(update: Update, context: ContextTypes.DEFAULT_TYPE):
             chosen = packs[idx][0]
             src0 = pend.get("src")
             fid0 = pend.get("fid")
-            if src0 and chosen == src0 and fid0 and await _sticker_no_set(bot, src0, fid0):
-                # já está no pack: memoriza (aprende nome personalizado) sem duplicar
+            known_pack = bool(src0 and chosen == src0 and any(
+                t == pack_type and n == chosen for t, n, _ in list_packs(user.id)))
+            if known_pack and fid0 and await _sticker_no_set(bot, src0, fid0):
+                # Só evita o add quando a posse já foi confirmada anteriormente.
                 tc0 = next((c for n, c in packs if n == chosen), 0)
                 save_pack(user.id, pack_type, chosen, tc0)
                 await query.edit_message_text(
@@ -878,12 +886,13 @@ async def callback_kang(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     del_pack(user.id, pack_type, chosen)
             if vivos < 0 or vivos >= 120:
                 pend["packs"] = [(n, c) for n, c in packs if n != chosen]
+                # o pending foi dado como pop lá em cima: re-registra,
+                # senão o menu reexibido volta com botões mortos
                 if not pend["packs"]:
-                    try:
-                        await query.answer("Esse pack sumiu. Manda /kang de novo.", show_alert=True)
-                    except Exception:
-                        pass
+                    await query.edit_message_text(
+                        "❌ Esse pack foi apagado ou ficou cheio. Mande /kang de novo.")
                     return
+                _remember_pending(query.message.chat.id, query.message.message_id, pend)
                 try:
                     await query.answer("Esse pack sumiu — escolhe outro.")
                 except Exception:

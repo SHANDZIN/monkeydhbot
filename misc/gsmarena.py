@@ -32,8 +32,8 @@ def _sweep():
     now = time.time()
     for sid in [s for s, v in _searches.items() if now - v['ts'] > 900]:
         _searches.pop(sid, None)
-    if len(_searches) > 200:
-        _searches.clear()
+    while len(_searches) > 200:
+        _searches.pop(next(iter(_searches)))
 
 
 async def _get(path):
@@ -55,7 +55,9 @@ async def search_device(query):
         a, img, strong = li.find("a"), li.find("img"), li.find("strong")
         if not a or not strong:
             continue
-        href = (a.get("href") or "").replace(".php", "")
+        href = (a.get("href") or "").strip()
+        if href.endswith(".php"):
+            href = href[:-4]
         name = re.sub(r"\s+", " ", strong.get_text(" ", strip=True))
         out.append({
             "id": href,
@@ -120,18 +122,41 @@ LABELS = (
 )
 
 
+def _escape_limited(value, limit):
+    """Limita o HTML sem cortar uma entidade no meio."""
+    escaped = html.escape(value)
+    if len(escaped) <= limit:
+        return escaped
+    pieces = []
+    used = 0
+    for char in value:
+        piece = html.escape(char)
+        if used + len(piece) > limit - 3:
+            break
+        pieces.append(piece)
+        used += len(piece)
+    return "".join(pieces) + "..."
+
+
 def format_specs(dev):
     parts = []
     if dev["image"]:
-        parts.append(f'<a href="{dev["image"]}">\u2000</a>')
-    parts.append(f'<a href="{dev["url"]}"><b>{html.escape(dev["name"])}</b></a>\n')
+        parts.append(f'<a href="{html.escape(dev["image"], quote=True)}">\u2000</a>')
+    parts.append(f'<a href="{html.escape(dev["url"], quote=True)}"><b>'
+                 f'{_escape_limited(dev["name"], 300)}</b></a>\n')
     for label, (cat, attrs) in LABELS:
         v = _spec(dev["details"], cat, attrs).strip()
         if not v or v == "-":
             continue
-        parts.append(f"<b>{label}:</b> <i>{html.escape(v)}</i>\n")
-    text = "\n".join(parts).strip()
-    return text if len(text) <= 4000 else text[:3997] + "..."
+        prefix, suffix = f"<b>{label}:</b> <i>", "</i>\n"
+        remaining = 4000 - len("\n".join(parts)) - 1 - len(prefix) - len(suffix)
+        if remaining < 3:
+            break
+        value = _escape_limited(v, remaining)
+        parts.append(prefix + value + suffix)
+        if len(html.escape(v)) > remaining:
+            break
+    return "\n".join(parts).strip()
 
 
 def _keyboard(results, owner, sid, page):
@@ -175,9 +200,10 @@ async def cmd_gsm(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         results = await search_device(query)
     except Exception as e:
+        # sem Markdown: texto de exceção cru quebra o parse de entidades
         err = "⏳ GSMArena limitou as buscas (429). Tente novamente em alguns minutos." \
-            if "ratelimit" in str(e) else f"❌ Erro ao buscar: `{str(e)[:150]}`"
-        await status.edit_text(err, parse_mode='Markdown')
+            if "ratelimit" in str(e) else f"❌ Erro ao buscar: {str(e)[:150]}"
+        await status.edit_text(err)
         return
     if not results:
         await status.edit_text(f"❌ Nada encontrado para \"{query}\".")
@@ -188,16 +214,16 @@ async def cmd_gsm(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await status.edit_text(format_specs(dev), parse_mode='HTML',
                                    disable_web_page_preview=False)
         except Exception as e:
-            await status.edit_text(f"❌ Erro ao abrir specs: `{str(e)[:150]}`",
-                                   parse_mode='Markdown')
+            await status.edit_text(f"❌ Erro ao abrir specs: {str(e)[:150]}")
         return
     _sweep()
-    sid = uuid.uuid4().hex[:5]
+    sid = uuid.uuid4().hex[:12]
     _searches[sid] = {"results": results, "owner": update.effective_user.id,
                       "ts": time.time()}
     kb, _ = _keyboard(results, update.effective_user.id, sid, 1)
-    await status.edit_text(f"📱 **{len(results)}** aparelhos para \"{query}\":",
-                           parse_mode='Markdown', reply_markup=kb)
+    # sem parse_mode: o texto da busca vem do usuário (* _ ` [ quebram o Markdown)
+    await status.edit_text(f"📱 {len(results)} aparelhos para \"{query}\":",
+                           reply_markup=kb)
 
 
 async def gsm_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -218,6 +244,14 @@ async def gsm_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
     except (ValueError, TypeError):
         return
+    _sweep()
+    entry = _searches.get(sid)
+    if not entry:
+        await query.answer("❌ Busca expirada (15min). Manda um !d novo.", show_alert=True)
+        return
+    if query.from_user.id != entry["owner"]:
+        await query.answer("❌ Só quem buscou pode mexer.", show_alert=True)
+        return
     if action == "gsm_x":
         _searches.pop(sid, None)
         try:
@@ -225,10 +259,6 @@ async def gsm_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except Exception:
             pass
         await query.answer()
-        return
-    entry = _searches.get(sid)
-    if not entry:
-        await query.answer("❌ Busca expirada (15min). Manda um !d novo.", show_alert=True)
         return
     if action == "gsm_p":
         try:
@@ -242,17 +272,22 @@ async def gsm_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             pass
         await query.answer()
     elif action == "gsm_d":
-        _searches.pop(sid, None)
         try:
             idx = int(arg)
+            if idx < 0:
+                raise IndexError(idx)
             dev_id = entry["results"][idx]["id"]
         except (ValueError, TypeError, IndexError, KeyError):
             await query.answer("❌ Opção expirada. Manda um !d novo.", show_alert=True)
             return
+        await query.answer()
         try:
             dev = await fetch_device(dev_id)
             await query.edit_message_text(format_specs(dev), parse_mode='HTML')
         except Exception as e:
-            await query.answer(f"Erro: {str(e)[:100]}", show_alert=True)
+            kb, _ = _keyboard(entry["results"], int(owner), sid, idx // PER_PAGE + 1)
+            await query.edit_message_text(
+                f"❌ Erro ao abrir specs: {str(e)[:100]}. Tente novamente.",
+                reply_markup=kb)
             return
-        await query.answer()
+        _searches.pop(sid, None)
