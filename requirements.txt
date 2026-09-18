@@ -1,5 +1,6 @@
 python-telegram-bot>=21.0
 yt-dlp[default]>=2024.8.0
+curl-cffi>=0.5  # impersonate do yt-dlp (Instagram exige p/ extração)
 httpx
 python-dotenv
 pillow

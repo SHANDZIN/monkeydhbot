@@ -8,6 +8,7 @@ import functools
 import http.cookiejar
 import httpx
 import tempfile
+from urllib.parse import urlparse
 import yt_dlp
 import subprocess
 import threading as _th
@@ -218,29 +219,48 @@ async def cookies_doc_handler(update, context):
                 pass
         if not all_c:
             await status.edit_text(
-                "❌ Arquivo sem cookies. Exporte logado no youtube.com "
+                "❌ Arquivo sem cookies. Exporte logado no youtube.com ou instagram.com "
                 "(extensão 'Get cookies.txt LOCALLY').")
             return
-        yt = sum(1 for c in all_c if 'youtube' in (c.domain or ''))
 
         dest = find_cookies()
-        if os.path.exists(dest):
-            os.replace(dest, dest + f".bak.{int(time.time())}")
-            baks = sorted(
-                f for f in os.listdir(os.path.dirname(dest) or ".")
-                if f.startswith(os.path.basename(dest) + ".bak."))
-            for old in baks[:-2]:
+        # mescla com o atual: cookies do youtube + instagram convivem no mesmo arquivo
+        try:
+            jar = http.cookiejar.MozillaCookieJar(dest)
+            if os.path.exists(dest):
                 try:
-                    os.unlink(os.path.join(os.path.dirname(dest) or ".", old))
+                    jar.load(ignore_discard=True, ignore_expires=True)
                 except Exception:
                     pass
-        with open(dest, "wb") as f:
-            f.write(raw)
+            for c in all_c:
+                try:
+                    jar.set_cookie(c)
+                except Exception:
+                    pass
+            if os.path.exists(dest):
+                os.replace(dest, dest + f".bak.{int(time.time())}")
+                baks = sorted(
+                    f for f in os.listdir(os.path.dirname(dest) or ".")
+                    if f.startswith(os.path.basename(dest) + ".bak."))
+                for old in baks[:-2]:
+                    try:
+                        os.unlink(os.path.join(os.path.dirname(dest) or ".", old))
+                    except Exception:
+                        pass
+            jar.save(dest, ignore_discard=True, ignore_expires=True)
+        except Exception as e:
+            await status.edit_text(f"❌ Não consegui salvar os cookies (`{str(e)[:120]}`).")
+            return
         _cookies_cache.clear()
-        warn = "" if yt else "\n⚠️ NENHUM cookie do youtube — exporte com youtube.com aberto e logado."
+        total, yt, ig = _count_cookies(dest) or (0, 0, 0)
+        warn = ""
+        if yt == 0:
+            warn += "\n⚠️ NENHUM cookie do youtube — exporte com youtube.com aberto e logado."
+        if ig == 0:
+            warn += "\nℹ️ Sem cookies do instagram — posts/fotos privados do insta podem falhar."
         await status.edit_text(
-            f"✅ cookies.txt ativo ({len(all_c)} cookies, {yt} do youtube).{warn}\n"
-            f"Vale na hora, sem reiniciar.")
+            f"✅ cookies.txt atualizado ({total} cookies: {yt} youtube, {ig} instagram).{warn}\n"
+            f"Mesclado com os anteriores, vale na hora, sem reiniciar.")
     except Exception as e:
         await status.edit_text(
             f"❌ Cookies inválidos (`{str(e)[:120]}`). Precisa ser Netscape, não JSON.")
@@ -289,28 +309,49 @@ def _has_cmd(nome: str) -> bool:
 _cookies_cache = {}
 
 
+def _count_cookies(path=None):
+    """(total, youtube, instagram) do cookies.txt. None se ausente/inválido."""
+    try:
+        jar = http.cookiejar.MozillaCookieJar(path or find_cookies())
+        jar.load(ignore_discard=True, ignore_expires=True)
+    except Exception:
+        return None
+    total = yt = ig = 0
+    for c in jar:
+        total += 1
+        d = (c.domain or '').lower()
+        if 'youtube' in d:
+            yt += 1
+        if 'instagram' in d:
+            ig += 1
+    return total, yt, ig
+
+
 def cookies_status() -> str:
     found = find_cookies()
     try:
         st = os.stat(found)
         key = (found, st.st_mtime, st.st_size)
     except OSError:
-        return "ausente — bot vai sem login (YouTube limita qualidade)"
+        return "ausente — bot vai sem login (YouTube limita qualidade, Instagram falha)"
     if key in _cookies_cache:
         return _cookies_cache[key]
-    try:
-        jar = http.cookiejar.MozillaCookieJar(found)
-        jar.load(ignore_discard=True, ignore_expires=True)
-        all_c = list(jar)
-        yt = sum(1 for c in all_c if 'youtube' in (c.domain or ''))
-        if not all_c:
+    total, yt, ig = _count_cookies(found) or (0, 0, 0)
+    if total == 0:
+        try:
+            jar = http.cookiejar.MozillaCookieJar(found)
+            jar.load(ignore_discard=True, ignore_expires=True)
             res = "vazio (0 cookies) — exporte de novo logado no youtube.com"
-        elif yt == 0:
-            res = f"{len(all_c)} cookies mas NENHUM do youtube — exporte com youtube.com aberto e logado"
-        else:
-            res = f"OK ({len(all_c)} cookies, {yt} do youtube)"
-    except Exception as e:
-        res = f"inválido ({str(e)[:100]}) — precisa ser Netscape (extensão 'Get cookies.txt LOCALLY'), não JSON"
+        except Exception as e:
+            res = (f"inválido ({str(e)[:100]}) — precisa ser Netscape "
+                   "(extensão 'Get cookies.txt LOCALLY'), não JSON")
+    elif yt == 0 and ig == 0:
+        res = (f"{total} cookies mas NENHUM do youtube/instagram — exporte com "
+               "youtube.com ou instagram.com aberto e logado")
+    else:
+        res = f"OK ({total} cookies, {yt} do youtube, {ig} do instagram)"
+        if ig == 0:
+            res += " — fotos/posts do insta podem pedir login"
     _cookies_cache.clear()
     _cookies_cache[key] = res
     return res
@@ -339,6 +380,20 @@ def _tmp_base():
 _TMP_BASE = _tmp_base()
 
 
+@functools.lru_cache(maxsize=1)
+def _has_impersonate() -> bool:
+    try:
+        import curl_cffi  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
+def impersonate_opt() -> dict:
+    """Impersonate do yt-dlp (via curl-cffi): Instagram exige p/ extração anônima/API."""
+    return {'impersonate': 'chrome'} if _has_impersonate() else {}
+
+
 def base_ydl_opts(extra=None) -> dict:
     opts = {
         'quiet': True,
@@ -362,6 +417,8 @@ def base_ydl_opts(extra=None) -> dict:
         'js_runtimes': {'deno': {}, 'node': {}},
         'extractor_args': {'youtube': {'player_client': ['android', 'web', 'mweb', 'web_embedded']}},
     }
+    if _has_impersonate():
+        opts['impersonate'] = 'chrome'
     if os.path.exists(cp := find_cookies()):
         opts['cookiefile'] = cp
     if extra:
@@ -502,6 +559,329 @@ def _first_entry(info):
             if e and (e.get('formats') or e.get('url')):
                 return e
     return info
+
+
+# --- Posts de FOTO (Instagram/X) ---
+# yt-dlp é só-vídeo nesses extratores: foto levanta "no video in this post"
+# (insta) ou "no video could be found" (X). O bot resolve por conta própria:
+# usa os thumbnails do extract ou busca as imagens via HTTP e envia foto/álbum.
+
+_PHOTO_POST_HINTS = (
+    "no video in this post",      # Instagram foto
+    "no video could be found",    # X/Twitter só-foto
+    "is not a video",
+)
+
+_UA_EMBED = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+             '(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36')
+
+
+def _is_photo_post_err(msg) -> bool:
+    low = (msg or "").lower()
+    return any(h in low for h in _PHOTO_POST_HINTS)
+
+
+def _entry_has_video(entry) -> bool:
+    try:
+        for f in (entry or {}).get('formats') or []:
+            if ((f.get('vcodec') or 'none') != 'none'
+                    and (f.get('url') or '').startswith('http')):
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def _info_has_video(info) -> bool:
+    if _entry_has_video(info):
+        return True
+    try:
+        for e in (info or {}).get('entries') or []:
+            if e and _entry_has_video(e):
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def _largest_thumb_url(entry):
+    """Maior thumbnail do item (p/ foto é tudo que o yt-dlp entrega)."""
+    best = None
+    try:
+        for t in (entry or {}).get('thumbnails') or []:
+            u = t.get('url') or ''
+            if not u.startswith('http'):
+                continue
+            score = (t.get('width') or 0) * (t.get('height') or 0)
+            if best is None or score > best[0]:
+                best = (score, u)
+    except Exception:
+        pass
+    if best:
+        return best[1]
+    try:
+        th = (entry or {}).get('thumbnail') or ''
+        if th.startswith('http'):
+            return th
+    except Exception:
+        pass
+    return None
+
+
+def _collect_photo_urls(info, limit=10):
+    """URLs das fotos de um post/carrossel sem vídeo (maior thumb de cada item)."""
+    urls = []
+    try:
+        entries = (info or {}).get('entries')
+        items = [e for e in entries if e] if entries else [info]
+        for e in items:
+            if _entry_has_video(e):
+                continue
+            u = _largest_thumb_url(e)
+            if u and u not in urls:
+                urls.append(u)
+            if len(urls) >= limit:
+                break
+    except Exception:
+        pass
+    return urls
+
+
+def _site_cookies(*domains):
+    """Cookies do cookies.txt filtrados por domínio, p/ requests HTTP autenticados."""
+    d = {}
+    try:
+        jar = http.cookiejar.MozillaCookieJar(find_cookies())
+        jar.load(ignore_discard=True, ignore_expires=True)
+        for c in jar:
+            dom = (c.domain or '').lstrip('.').lower()
+            if any(dom == x or dom.endswith('.' + x) for x in domains):
+                d[c.name] = c.value
+    except Exception:
+        pass
+    return d
+
+
+def _parse_images_from_html(page, limit=10):
+    """og:image/twitter:image + display_url embutido (embed do Instagram)."""
+    urls = []
+    try:
+        pats = (
+            r'<meta[^>]+(?:property|name)=["\'](?:og:image|twitter:image)(?::src)?["\'][^>]+content=["\']([^"\']+)["\']',
+            r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+(?:property|name)=["\'](?:og:image|twitter:image)(?::src)?["\']',
+        )
+        for pat in pats:
+            for m in re.finditer(pat, page or '', re.IGNORECASE):
+                u = html.unescape(m.group(1)).replace('\\/', '/').replace('\\u0026', '&')
+                if u.startswith('http') and u not in urls:
+                    urls.append(u)
+        # JSON embutido do embed (carrossel): "display_url":"https://scontent..."
+        # (Instagram escapa / como \/ dentro do JSON embutido)
+        for m in re.finditer(r'display_url\\*"\s*:\s*\\*"((?:[^"\\]|\\.)+)', page or ''):
+            u = html.unescape(m.group(1)).replace('\\/', '/').replace('\\u0026', '&')
+            if (u.startswith('http') and u not in urls
+                    and ('scontent' in u or 'fbcdn' in u)):
+                urls.append(u)
+    except Exception:
+        pass
+    return urls[:limit]
+
+
+async def _get_page(url, cookies=None, referer=None, timeout=12):
+    try:
+        async with httpx.AsyncClient(
+                timeout=timeout, follow_redirects=True,
+                headers={'User-Agent': _UA_EMBED,
+                         'Accept-Language': 'pt-BR,pt;q=0.9,en;q=0.8',
+                         'Referer': referer or 'https://www.google.com/'},
+                cookies=cookies or {}) as client:
+            r = await client.get(url)
+            if r.status_code != 200:
+                return ""
+            return r.text
+    except Exception as e:
+        print(f"⚠️ fallback foto: GET falhou {url[:60]}: {str(e)[:100]}")
+        return ""
+
+
+async def _insta_post_images(url, limit=10):
+    m = re.search(r'instagram\.com/(?:p|reel|reels|tv)/([A-Za-z0-9_-]+)', url or '')
+    code = m.group(1) if m else None
+    cookies = _site_cookies('instagram.com')
+    urls = []
+    if code:
+        # embed público: funciona sem login e traz as fotos do carrossel
+        page = await _get_page(f'https://www.instagram.com/p/{code}/embed/',
+                               cookies=cookies, referer='https://www.instagram.com/')
+        urls = _parse_images_from_html(page, limit)
+    if not urls:
+        page = await _get_page(url, cookies=cookies, referer='https://www.instagram.com/')
+        urls = _parse_images_from_html(page, limit)
+    # embed mistura avatar/logo: prefere CDN de mídia
+    cdn = [u for u in urls if 'scontent' in u or 'fbcdn' in u]
+    return (cdn or urls)[:limit]
+
+
+async def _x_post_images(url, limit=10):
+    m = re.search(r'(?:twitter|x)\.com/\w+/status/(\d+)', url or '')
+    tid = m.group(1) if m else None
+    if tid:
+        for api in ('https://api.fxtwitter.com', 'https://api.fixupx.com',
+                    'https://api.vxtwitter.com'):
+            try:
+                async with httpx.AsyncClient(timeout=10, follow_redirects=True,
+                                             headers={'User-Agent': _UA_EMBED}) as client:
+                    r = await client.get(f'{api}/i/status/{tid}')
+                    if r.status_code != 200:
+                        continue
+                    js = r.json()
+            except Exception:
+                continue
+            try:
+                tw = (js.get('tweet') or js) if isinstance(js, dict) else {}
+                photos = (tw.get('media') or {}).get('photos') or []
+                urls = [p.get('url') for p in photos
+                        if isinstance(p, dict) and (p.get('url') or '').startswith('http')]
+                if urls:
+                    return urls[:limit]
+            except Exception:
+                pass
+    page = await _get_page(url, referer='https://x.com/')
+    urls = _parse_images_from_html(page, limit)
+    # página de erro/login do X traz avatar/logo (profile_images/abs.twimg):
+    # foto de tweet real vem de pbs.twimg.com/media ou card_img
+    junk = ('profile_images', 'abs.twimg.com', 'twitter-icons', 'default_profile')
+    return [u for u in urls if not any(j in u for j in junk)][:limit]
+
+
+async def _og_images(url, limit=10):
+    page = await _get_page(url)
+    return _parse_images_from_html(page, limit)
+
+
+async def fetch_post_images(url, limit=10):
+    """Fallback HTTP p/ posts de FOTO (yt-dlp não entrega foto no insta/X)."""
+    try:
+        host = (urlparse(url).hostname or '').lower()
+    except Exception:
+        host = ''
+    try:
+        if 'instagram.com' in host:
+            return await _insta_post_images(url, limit)
+        if host in ('x.com', 'twitter.com') or host.endswith(('.x.com', '.twitter.com')):
+            return await _x_post_images(url, limit)
+        return await _og_images(url, limit)
+    except Exception as e:
+        print(f"⚠️ fallback foto falhou: {str(e)[:120]}")
+        return []
+
+
+async def _send_post_photos(context, chat_id, status_msg, title, url, urls, stop_action):
+    """Baixa as fotos (thumbs do yt-dlp ou fallback HTTP) e envia foto/álbum."""
+    from telegram import InputFile, InputMediaPhoto
+    from contextlib import ExitStack
+
+    if not urls:
+        urls = await fetch_post_images(url)
+    if not urls:
+        await edit_status(status_msg,
+            "❌ Esse post parece ser só foto(s) e não consegui extrair as imagens.\n"
+            "Se for privado/restrito, mande um `cookies.txt` logado no instagram.com no meu privado.")
+        stop_action()
+        return
+
+    with tempfile.TemporaryDirectory(dir=_TMP_BASE) as tmpdir:
+        paths = []
+        try:
+            async with httpx.AsyncClient(timeout=25, follow_redirects=True,
+                                         headers={'User-Agent': _UA_EMBED,
+                                                  'Referer': 'https://www.instagram.com/'}) as client:
+                for i, u in enumerate(urls[:10]):
+                    try:
+                        r = await client.get(u, timeout=25)
+                        r.raise_for_status()
+                        blob = r.content
+                        if not blob or len(blob) > 10 * 1024 * 1024:
+                            continue
+                        low = u.lower().split('?')[0]
+                        ctype = r.headers.get('content-type', '')
+                        ext = '.jpg'
+                        if low.endswith('.png') or 'image/png' in ctype:
+                            ext = '.png'
+                        elif low.endswith('.webp') or 'image/webp' in ctype:
+                            ext = '.webp'
+                        p = os.path.join(tmpdir, f'foto{i}{ext}')
+                        with open(p, 'wb') as f:
+                            f.write(blob)
+                        try:
+                            from PIL import Image
+                            with Image.open(p) as im:
+                                im.verify()
+                        except Exception:
+                            try:
+                                os.unlink(p)
+                            except Exception:
+                                pass
+                            continue
+                        paths.append(p)
+                    except Exception as e:
+                        print(f"⚠️ foto {i} falhou: {str(e)[:100]}")
+                        continue
+        except Exception as e:
+            print(f"⚠️ download fotos falhou: {str(e)[:120]}")
+
+        if not paths:
+            await edit_status(status_msg,
+                "❌ Achei os links das fotos mas nenhuma imagem válida baixou. Tente de novo.")
+            stop_action()
+            return
+
+        base = truncate_caption(f"✅ **{md_esc((title or 'foto')[:200])}**")
+        try:
+            if len(paths) == 1:
+                async def _send_photo():
+                    with ExitStack() as st:
+                        f = st.enter_context(open(paths[0], "rb"))
+                        return await context.bot.send_photo(
+                            chat_id=chat_id,
+                            photo=InputFile(f, filename=os.path.basename(paths[0])),
+                            caption=base, parse_mode='Markdown')
+                m = await send_with_retry(_send_photo, chat_id, "envio foto")
+                print(f"📤 foto enviada: {os.path.getsize(paths[0])/(1024*1024):.2f}MB")
+                try:
+                    from media.fastpath import set_cached
+                    if getattr(m, 'photo', None):
+                        set_cached(url, m.photo[-1].file_id, 'photo')
+                except Exception:
+                    pass
+            else:
+                async def _send_album():
+                    with ExitStack() as st:
+                        media = []
+                        for i, p in enumerate(paths):
+                            f = st.enter_context(open(p, "rb"))
+                            kw = dict(media=InputFile(f, filename=os.path.basename(p)))
+                            if i == 0:
+                                kw.update(caption=base, parse_mode='Markdown')
+                            media.append(InputMediaPhoto(**kw))
+                        return await context.bot.send_media_group(chat_id=chat_id, media=media)
+                ms = await send_with_retry(_send_album, chat_id, "envio álbum")
+                print(f"📤 álbum enviado: {len(paths)} fotos")
+                try:
+                    from media.fastpath import set_cached
+                    if ms and getattr(ms[0], 'photo', None):
+                        set_cached(url, ms[0].photo[-1].file_id, 'photo')
+                except Exception:
+                    pass
+            try:
+                await status_msg.delete()
+            except Exception:
+                pass
+        except Exception as e:
+            print(f"Erro Upload foto: {e}")
+            await edit_status(status_msg, f"❌ Erro no envio das fotos: {str(e)[:300]}")
+        finally:
+            stop_action()
 
 
 def _fmt_mb(f):
@@ -645,8 +1025,15 @@ async def process_download(update, context, url, status_msg, mode, resolution, t
         async def _fail(last_err):
             msg = "❌ Falha no download."
             low = (last_err or "").lower()
+            if ("empty media response" in low or ("instagram" in low and (
+                    "login" in low or "rate-limit" in low
+                    or "redirected" in low or "empty" in low))):
+                msg += ("\n\n📸 Instagram negou o acesso anônimo a esse post (privado/restrito "
+                        "ou limite sem login).\nComo resolver: exporte o `cookies.txt` LOGADO em "
+                        "instagram.com (extensão 'Get cookies.txt LOCALLY') e me mande no privado — "
+                        "o bot mescla com os do YouTube e vale na hora.")
             # \bbot\b (não substring): evita falso positivo em palavras como "both".
-            if "sign in" in low or re.search(r"\bbot\b", low) or "login" in low or "cookies" in low:
+            elif "sign in" in low or re.search(r"\bbot\b", low) or "login" in low or "cookies" in low:
                 msg += "\n\n🍪 YouTube pediu login. Crie/atualize o arquivo `cookies.txt` (exporte do navegador logado) e tente de novo."
             elif "signature" in low or "challenge" in low or "reload" in low or "javascript" in low or "ejs" in low:
                 msg += ("\nFalta o motor JavaScript do yt-dlp (challenge EJS do YouTube)."
@@ -690,10 +1077,28 @@ async def process_download(update, context, url, status_msg, mode, resolution, t
                     await asyncio.sleep(2)
 
             if not info:
+                if _is_photo_post_err(last_err):
+                    # yt-dlp é só-vídeo no insta/X: foto cai no fallback de FOTOS
+                    await _send_post_photos(
+                        context, chat_id, status_msg, title_hint, url, None,
+                        stop_action)
+                    return
                 await _fail(last_err)
                 return
 
             t_extract = time.time() - t0
+
+            # carrossel/post sem NENHUM vídeo: envia as fotos em vez de falhar
+            photo_urls = _collect_photo_urls(info)
+            if photo_urls and not _info_has_video(info):
+                try:
+                    _ptitle = txt(info.get("title")) if isinstance(info, dict) else ""
+                except Exception:
+                    _ptitle = ""
+                await _send_post_photos(
+                    context, chat_id, status_msg, _ptitle or title_hint,
+                    url, photo_urls, stop_action)
+                return
 
             info = _first_entry(info)
             try:

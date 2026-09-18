@@ -66,7 +66,7 @@ async def auto_dl(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if len(cooldown) > 500:
         cooldown.clear()
 
-    status = await msg.reply_text("⬇️ Baixando vídeo...")
+    status = await msg.reply_text("⬇️ Baixando mídia...")
     if (alvo, 'video') in active_downloads:
         await status.edit_text("Já estou baixando esse.")
         return
@@ -80,7 +80,7 @@ async def auto_dl(update: Update, context: ContextTypes.DEFAULT_TYPE):
         cancel_tokens.pop(next(iter(cancel_tokens)), None)
     try:
         await status.edit_text(
-            "⬇️ Baixando vídeo...",
+            "⬇️ Baixando mídia...",
             reply_markup=InlineKeyboardMarkup([[
                 InlineKeyboardButton("❌ Cancelar", callback_data=f"ytx:{ctok}")]]))
     except Exception:

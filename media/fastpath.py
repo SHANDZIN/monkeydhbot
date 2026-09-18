@@ -113,6 +113,11 @@ def _extract_direct_sync(url, cookiefile=None):
     }
     if cookiefile and os.path.exists(cookiefile):
         opts["cookiefile"] = cookiefile
+    try:
+        from media.downloader import impersonate_opt
+        opts.update(impersonate_opt())
+    except Exception:
+        pass
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(url, download=False)
     if not info:
@@ -187,6 +192,14 @@ async def get_direct_url(url, cookiefile=None):
         return None
 
 
+def _looks_like_image(u):
+    try:
+        path = (urlparse(u).path or '').lower()
+        return path.endswith(('.jpg', '.jpeg', '.png', '.webp'))
+    except Exception:
+        return False
+
+
 async def try_fast_send(msg, url):
     """Tenta enviar sem baixar. Retorna True se resolveu (cache ou URL direta)."""
     from telegram.constants import ParseMode
@@ -205,6 +218,35 @@ async def try_fast_send(msg, url):
         except Exception:
             pass
 
+    # posts de FOTO (yt-dlp não entrega foto no insta/X): Telegram puxa a URL
+    # sozinho — instantâneo, sem download no bot. Falhou? cai p/ o fluxo lento.
+    try:
+        from media.downloader import fetch_post_images
+        img_urls = await fetch_post_images(url, limit=10)
+    except Exception:
+        img_urls = None
+    if img_urls:
+        try:
+            if len(img_urls) == 1:
+                sent = await msg.reply_photo(photo=img_urls[0])
+                try:
+                    if getattr(sent, 'photo', None):
+                        set_cached(url, sent.photo[-1].file_id, 'photo')
+                except Exception:
+                    pass
+            else:
+                from telegram import InputMediaPhoto
+                ms = await msg.reply_media_group(
+                    media=[InputMediaPhoto(media=u) for u in img_urls[:10]])
+                try:
+                    if ms and getattr(ms[0], 'photo', None):
+                        set_cached(url, ms[0].photo[-1].file_id, 'photo')
+                except Exception:
+                    pass
+            return True
+        except Exception:
+            pass
+
     cookiefile = None
     for p in (os.path.join(BASE, "cookies.txt"),
               os.path.normpath(os.path.join(BASE, "..", "cookies.txt"))):
@@ -215,6 +257,17 @@ async def try_fast_send(msg, url):
     direct = await get_direct_url(url, cookiefile)
     if not direct:
         return False
+    if _looks_like_image(direct):
+        try:
+            sent = await msg.reply_photo(photo=direct)
+            try:
+                if getattr(sent, 'photo', None):
+                    set_cached(url, sent.photo[-1].file_id, 'photo')
+            except Exception:
+                pass
+            return True
+        except Exception:
+            return False
     try:
         await msg.chat.send_action("upload_video")
     except Exception:

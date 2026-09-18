@@ -79,5 +79,8 @@ sudo systemctl restart bot
   `sudo growpart /dev/sda 1 && sudo resize2fs /dev/sda1` (ajuste o device
   via `lsblk` se for diferente).
 - YouTube pedindo login / qualidade baixa: mande um `cookies.txt`
-  Netscape no PV do bot (ele ativa na hora) — `🍪` no log do boot mostra o status.
+  Netscape no PV do bot (ele ativa na hora, mesclando com o atual) — `🍪` no log do boot mostra o status.
+- Instagram falhando ("empty media response") ou foto não baixa: o `cookies.txt`
+  precisa ter cookies com instagram.com logado (exporte com instagram.com aberto,
+  mesma extensão). Posts de foto (insta/X) são enviados como foto/álbum.
 - Não use Docker aqui: a imagem come ~1GB à toa; systemd + venv é mais leve.
