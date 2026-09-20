@@ -70,7 +70,7 @@ def _ptax_venda(vals):
 
 
 async def _fetch_moeda(client, moeda):
-    """PTAX do BCB: (venda, pct vs dia útil anterior, 'dd/mm'). Vale p/ USD e EUR."""
+    """PTAX do BCB: (venda, pct vs dia útil anterior, 'dd/mm')."""
     base = (datetime.now(timezone.utc) - timedelta(hours=3)).date()
     vals, d = [], base
     for _ in range(7):
@@ -94,23 +94,26 @@ async def _fetch_moeda(client, moeda):
     return venda, pct, dd
 
 
-async def _fetch_crypto(client):
-    """BTC/ETH em BRL com variação 24h (Binance, sem chave)."""
+async def _fetch_binance(client):
+    """Binance (sem chave): USDT/BTC/ETH em BRL com variação 24h.
+    USDT ~= dólar ao vivo (negocia 24/7, inclusive fim de semana)."""
     b = await client.get(
         "https://api.binance.com/api/v3/ticker/24hr",
-        params={"symbols": '["BTCBRL","ETHBRL"]'})
+        params={"symbols": '["BTCBRL","ETHBRL","USDTBRL"]'})
     b.raise_for_status()
     tick = {t.get("symbol"): t for t in b.json() if isinstance(t, dict)}
     out = {}
-    for sym, nome in (("BTCBRL", "BTC"), ("ETHBRL", "ETH")):
+    for sym, nome in (("USDTBRL", "USDT"), ("BTCBRL", "BTC"), ("ETHBRL", "ETH")):
         t = tick.get(sym) or {}
         if not t.get("lastPrice"):
-            raise ValueError(f"crypto {nome} incompleto")
+            continue
         try:
             pct = float(t.get("priceChangePercent", 0))
         except (ValueError, TypeError):
             pct = 0
         out[nome] = (float(t["lastPrice"]), pct)
+    if "BTC" not in out and "ETH" not in out and "USDT" not in out:
+        raise ValueError("binance incompleta")
     return out
 
 
@@ -120,18 +123,22 @@ async def moedas_texto():
     if fresca and agora - _MOEDAS_CACHE["ts"] < MOEDAS_TTL:
         return fresca
     async with httpx.AsyncClient(timeout=20) as client:
-        dol, eur, cri = await asyncio.gather(
-            _fetch_moeda(client, "USD"), _fetch_moeda(client, "EUR"),
-            _fetch_crypto(client),
+        eur, cri = await asyncio.gather(
+            _fetch_moeda(client, "EUR"), _fetch_binance(client),
             return_exceptions=True)
-    if isinstance(dol, Exception):
-        print(f"dolar: PTAX USD falhou ({type(dol).__name__}: {str(dol)[:120]})")
-        dol = None
+        dol = cri.get("USDT") if isinstance(cri, dict) else None
+        if dol is None:
+            try:
+                v, p, _ = await _fetch_moeda(client, "USD")
+                dol = (v, p)
+            except Exception as e:
+                print(f"dolar: PTAX USD falhou ({type(e).__name__}: {str(e)[:120]})")
+                dol = None
     if isinstance(eur, Exception):
         print(f"dolar: PTAX EUR falhou ({type(eur).__name__}: {str(eur)[:120]})")
         eur = None
     if isinstance(cri, Exception):
-        print(f"dolar: crypto falhou ({type(cri).__name__}: {str(cri)[:120]})")
+        print(f"dolar: binance falhou ({type(cri).__name__}: {str(cri)[:120]})")
         cri = None
     if dol is None and eur is None and cri is None:
         if fresca:
@@ -142,7 +149,10 @@ async def moedas_texto():
     def var(pct):
         return f"{'🔺' if pct >= 0 else '🔻'} {pct:+.2f}%"
 
-    tag = f" (BCB {dol[2]})" if dol and dol[2] else ""
+    tag = ""
+    if eur and eur[2]:
+        hoje = (datetime.now(timezone.utc) - timedelta(hours=3)).strftime("%d/%m")
+        tag = f" (BCB {eur[2]}{'' if eur[2] == hoje else ' · fechado'})"
     linhas = [f"💵 **Cotações**{tag}", ""]
     if dol:
         linhas.append(f"🇺🇸 Dólar: R$ {dol[0]:,.2f} {var(dol[1])}")
