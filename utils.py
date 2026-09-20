@@ -66,7 +66,8 @@ async def moedas_texto():
             f"₿ BTC: R$ {float(b['bid']):,.2f} {var(b)}\n"
             f"Ξ ETH: R$ {float(t['bid']):,.2f} {var(t)}"
         ).replace(",", "X").replace(".", ",").replace("X", ".")
-    except Exception:
+    except Exception as e:
+        print(f"dolar: falhou ({type(e).__name__}: {str(e)[:150]})")
         return None
 
 
