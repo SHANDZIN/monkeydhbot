@@ -1,9 +1,10 @@
-import asyncio
 import httpx
+import asyncio
 import os
 import re
 import sqlite3
 import time
+from datetime import datetime, timedelta, timezone
 from telegram import Update
 from telegram.ext import ContextTypes
 from telegram.helpers import escape_markdown
@@ -47,80 +48,70 @@ def clima_chats():
 
 
 _MOEDAS_CACHE = {"ts": 0.0, "texto": None}
-MOEDAS_TTL = 15 * 60  # cotações valem 15min (evita 429 da API)
+MOEDAS_TTL = 15 * 60
 
 
-async def _moedas_awesome():
-    """Fonte primária: AwesomeAPI (moedas + crypto, com variação)."""
-    url = "https://economia.awesomeapi.com.br/json/last/USD-BRL,EUR-BRL,BTC-BRL,ETH-BRL"
-    async with httpx.AsyncClient(timeout=15) as client:
+async def _ptax_dia(client, dia, moeda="USD"):
+    """Boletins PTAX do dia (vazio em fim de semana/feriado)."""
+    ds = dia.strftime("%m-%d-%Y")
+    r = await client.get(
+        "https://olinda.bcb.gov.br/olinda/servico/PTAX/versao/v1/odata/"
+        f"CotacaoMoedaDia(moeda=@moeda,dataCotacao=@dataCotacao)"
+        f"?@moeda='{moeda}'&@dataCotacao='{ds}'&$top=5&$format=json")
+    r.raise_for_status()
+    return (r.json() or {}).get("value") or []
+
+
+def _ptax_venda(vals):
+    """Venda do fechamento (ou último boletim) + data."""
+    v = next((x for x in reversed(vals) if x.get("tipoBoletim") == "Fechamento"),
+             vals[-1])
+    return float(v["cotacaoVenda"]), (v.get("dataHoraCotacao") or "")[:10]
+
+
+async def _fetch_moeda(client, moeda):
+    """PTAX do BCB: (venda, pct vs dia útil anterior, 'dd/mm'). Vale p/ USD e EUR."""
+    base = (datetime.now(timezone.utc) - timedelta(hours=3)).date()
+    vals, d = [], base
+    for _ in range(7):
+        vals = await _ptax_dia(client, d, moeda)
+        if vals:
+            break
+        d -= timedelta(days=1)
+    if not vals:
+        raise ValueError(f"PTAX {moeda} sem dados")
+    venda, data = _ptax_venda(vals)
+    prev = None
+    d2 = d - timedelta(days=1)
+    for _ in range(7):
+        v2 = await _ptax_dia(client, d2, moeda)
+        if v2:
+            prev, _ = _ptax_venda(v2)
+            break
+        d2 -= timedelta(days=1)
+    pct = (venda / prev - 1) * 100 if prev else 0
+    dd = f"{data[8:10]}/{data[5:7]}" if len(data) >= 10 else ""
+    return venda, pct, dd
+
+
+async def _fetch_crypto(client):
+    """BTC/ETH em BRL com variação 24h (Binance, sem chave)."""
+    b = await client.get(
+        "https://api.binance.com/api/v3/ticker/24hr",
+        params={"symbols": '["BTCBRL","ETHBRL"]'})
+    b.raise_for_status()
+    tick = {t.get("symbol"): t for t in b.json() if isinstance(t, dict)}
+    out = {}
+    for sym, nome in (("BTCBRL", "BTC"), ("ETHBRL", "ETH")):
+        t = tick.get(sym) or {}
+        if not t.get("lastPrice"):
+            raise ValueError(f"crypto {nome} incompleto")
         try:
-            r = await client.get(url)
-            r.raise_for_status()
-        except httpx.HTTPStatusError as e:
-            if e.response.status_code != 429:
-                raise
-            espera = 5
-            try:
-                espera = max(1, min(20, int(e.response.headers.get("retry-after", 5))))
-            except (ValueError, TypeError):
-                pass
-            await asyncio.sleep(espera)
-            r = await client.get(url)
-            r.raise_for_status()
-        d = r.json()
-    u, e, b, t = d["USDBRL"], d["EURBRL"], d["BTCBRL"], d["ETHBRL"]
-
-    def var(x):
-        try:
-            v = float(x.get("pctChange", 0))
+            pct = float(t.get("priceChangePercent", 0))
         except (ValueError, TypeError):
-            v = 0
-        return f"{'🔺' if v >= 0 else '🔻'} {v:+.2f}%"
-
-    return (
-        "💵 **Cotações**\n\n"
-        f"🇺🇸 Dólar: R$ {float(u['bid']):,.2f} {var(u)}\n"
-        f"🇪🇺 Euro: R$ {float(e['bid']):,.2f} {var(e)}\n"
-        f"₿ BTC: R$ {float(b['bid']):,.2f} {var(b)}\n"
-        f"Ξ ETH: R$ {float(t['bid']):,.2f} {var(t)}"
-    ).replace(",", "X").replace(".", ",").replace("X", ".")
-
-
-async def _moedas_reserva():
-    """Fonte reserva (sem chave): er-api p/ fiat + Binance p/ crypto em BRL."""
-    async with httpx.AsyncClient(timeout=15) as client:
-        f = await client.get("https://open.er-api.com/v6/latest/USD")
-        f.raise_for_status()
-        fx = (f.json() or {}).get("rates") or {}
-        usd = float(fx.get("BRL") or 0)
-        eur = float(fx.get("EUR") or 0)
-        if not usd or not eur:
-            raise ValueError("câmbio incompleto")
-        b = await client.get(
-            "https://api.binance.com/api/v3/ticker/24hr",
-            params={"symbols": '["BTCBRL","ETHBRL"]'})
-        b.raise_for_status()
-        tick = {t.get("symbol"): t for t in b.json() if isinstance(t, dict)}
-        btc = tick.get("BTCBRL") or {}
-        eth = tick.get("ETHBRL") or {}
-        if not btc.get("lastPrice") or not eth.get("lastPrice"):
-            raise ValueError("crypto incompleto")
-
-        def var(x):
-            try:
-                v = float(x.get("priceChangePercent", 0))
-            except (ValueError, TypeError):
-                v = 0
-            return f"{'🔺' if v >= 0 else '🔻'} {v:+.2f}%"
-
-        return (
-            "💵 **Cotações** (reserva)\n\n"
-            f"🇺🇸 Dólar: R$ {usd:,.2f}\n"
-            f"🇪🇺 Euro: R$ {usd / eur:,.2f}\n"
-            f"₿ BTC: R$ {float(btc['lastPrice']):,.2f} {var(btc)}\n"
-            f"Ξ ETH: R$ {float(eth['lastPrice']):,.2f} {var(eth)}"
-        ).replace(",", "X").replace(".", ",").replace("X", ".")
+            pct = 0
+        out[nome] = (float(t["lastPrice"]), pct)
+    return out
 
 
 async def moedas_texto():
@@ -128,23 +119,43 @@ async def moedas_texto():
     fresca = _MOEDAS_CACHE["texto"]
     if fresca and agora - _MOEDAS_CACHE["ts"] < MOEDAS_TTL:
         return fresca
-    texto = None
-    try:
-        texto = await _moedas_awesome()
-    except Exception as e:
-        print(f"dolar: primária falhou ({type(e).__name__}: {str(e)[:150]})")
-    if texto is None:
-        try:
-            texto = await _moedas_reserva()
-        except Exception as e:
-            print(f"dolar: reserva falhou ({type(e).__name__}: {str(e)[:150]})")
-    if texto is not None:
-        _MOEDAS_CACHE.update(ts=agora, texto=texto)
-        return texto
-    if fresca:
-        return fresca + "\n\n⚠️ API instável agora — última cotação salva."
-    print("dolar: sem cache e sem API")
-    return None
+    async with httpx.AsyncClient(timeout=20) as client:
+        dol, eur, cri = await asyncio.gather(
+            _fetch_moeda(client, "USD"), _fetch_moeda(client, "EUR"),
+            _fetch_crypto(client),
+            return_exceptions=True)
+    if isinstance(dol, Exception):
+        print(f"dolar: PTAX USD falhou ({type(dol).__name__}: {str(dol)[:120]})")
+        dol = None
+    if isinstance(eur, Exception):
+        print(f"dolar: PTAX EUR falhou ({type(eur).__name__}: {str(eur)[:120]})")
+        eur = None
+    if isinstance(cri, Exception):
+        print(f"dolar: crypto falhou ({type(cri).__name__}: {str(cri)[:120]})")
+        cri = None
+    if dol is None and eur is None and cri is None:
+        if fresca:
+            return fresca + "\n\n⚠️ API instável agora — última cotação salva."
+        print("dolar: sem cache e sem API")
+        return None
+
+    def var(pct):
+        return f"{'🔺' if pct >= 0 else '🔻'} {pct:+.2f}%"
+
+    tag = f" (BCB {dol[2]})" if dol and dol[2] else ""
+    linhas = [f"💵 **Cotações**{tag}", ""]
+    if dol:
+        linhas.append(f"🇺🇸 Dólar: R$ {dol[0]:,.2f} {var(dol[1])}")
+    if eur:
+        linhas.append(f"🇪🇺 Euro: R$ {eur[0]:,.2f} {var(eur[1])}")
+    if cri:
+        if "BTC" in cri:
+            linhas.append(f"₿ BTC: R$ {cri['BTC'][0]:,.2f} {var(cri['BTC'][1])}")
+        if "ETH" in cri:
+            linhas.append(f"Ξ ETH: R$ {cri['ETH'][0]:,.2f} {var(cri['ETH'][1])}")
+    texto = "\n".join(linhas).replace(",", "X").replace(".", ",").replace("X", ".")
+    _MOEDAS_CACHE.update(ts=agora, texto=texto)
+    return texto
 
 
 async def cmd_dolar(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -190,8 +201,8 @@ async def clima_texto(cidade):
                     if br:
                         loc = br[0]
                         break
-                    # guarda o 1º estrangeiro da busca COMPLETA: aceitar o de um
-                    # pedaço encurtado ("New" de "New York") devolve cidade errada
+
+
                     if res and estrangeiro is None and q == cands[0]:
                         estrangeiro = res[0]
                         break
@@ -277,7 +288,7 @@ def _curto(cpu_model):
     nome = re.sub(r"\s+\d+-Core Processor", "", nome)
     nome = re.sub(r"\s+Processor$", "", nome)
     nome = re.sub(r"\s+", " ", nome.split("@")[0]).strip()
-    # ARM Ampere: "Neoverse-N1" etc. já é curto — mantém.
+
     return nome or cpu_model
 
 
@@ -330,7 +341,7 @@ async def cmd_specs(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     if line.startswith(('model name', 'Hardware', 'Processor')) and cpu_model == platform.machine():
                         cpu_model = line.split(':', 1)[1].strip()
                     elif line.startswith('Model') and not arm_model:
-                        # ARM (ex. Raspberry / alguns hypervisors)
+
                         arm_model = line.split(':', 1)[1].strip()
                     elif line.startswith('cpu cores') and not nucleos:
                         nucleos = int(line.split(':')[1])
@@ -338,8 +349,8 @@ async def cmd_specs(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         threads = int(line.split(':')[1])
         except Exception:
             pass
-        # ARM Ampere: cpuinfo raramente tem 'model name' — cai em aarch64 puro.
-        # Tenta lscpu como fallback (mostra Neoverse-N1).
+
+
         if cpu_model in ("aarch64", "arm64", "ARM"):
             try:
                 import subprocess as _sp

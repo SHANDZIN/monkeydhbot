@@ -47,7 +47,7 @@ async def auto_dl(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await msg.reply_text("Já estou baixando esse. 🔄")
         return
 
-    # fast path antes do antiflood: repetir o link resolve na hora
+
     fast_inflight.add(alvo)
     try:
         if await try_fast_send(msg, alvo):
@@ -57,7 +57,7 @@ async def auto_dl(update: Update, context: ContextTypes.DEFAULT_TYPE):
     finally:
         fast_inflight.discard(alvo)
 
-    # antiflood só p/ o download lento (yt-dlp)
+
     agora = time.time()
     if agora - cooldown.get(uid, 0) < 10:
         await msg.reply_text("⏳ Aguarde alguns segundos antes de enviar outro link.")
@@ -74,7 +74,7 @@ async def auto_dl(update: Update, context: ContextTypes.DEFAULT_TYPE):
     tup = (update, context, alvo, status, 'video', '720', 'video')
     await download_queue.put(tup)
     ctok = uuid.uuid4().hex[:6]
-    # mesmo formato do /yt: o handler ytx lê entry['owner']/entry['job']
+
     cancel_tokens[ctok] = {'job': tup, 'owner': uid}
     if len(cancel_tokens) > 200:
         cancel_tokens.pop(next(iter(cancel_tokens)), None)

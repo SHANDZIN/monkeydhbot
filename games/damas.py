@@ -247,7 +247,7 @@ def _busca(board, lado, travada, prof, alfa, beta, eu, nos):
 
 
 def _jogada_bot(g):
-    # A busca roda em outra thread e não deve alterar o tabuleiro visível.
+
     board = g['board'][:]
     eu = 'w' if g.get('w_id') == 0 else 'b'
     passos = _gen_passos(board, eu, g.get('travada'))

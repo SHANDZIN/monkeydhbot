@@ -22,8 +22,6 @@ def _int_env(key, default):
         return default
 
 
-# Branch Oracle Ampere A1 (4 OCPU ARM / 24GB): sem perfis, defaults fixos altos.
-# Ajuste fino via .env: DL_THREADS / DL_WORKERS / DL_FRAGMENTS / ARIA_SPLIT.
 MAX_WORKERS = _int_env("DL_THREADS", 16)
 N_DL_WORKERS = _int_env("DL_WORKERS", 4)
 N_FRAGMENTS = _int_env("DL_FRAGMENTS", 8)
@@ -53,9 +51,7 @@ USE_LOCAL_API = os.getenv("USE_LOCAL_API", "false").lower() == "true"
 MAX_UPLOAD_MB = 1900 if USE_LOCAL_API else 48
 
 
-# Rate limit de envio: evita 429 com workers paralelos.
-
-_SEND_INTERVAL = 0.2  # 200ms por chat
+_SEND_INTERVAL = 0.2
 _send_lock = _th.Lock()
 _next_allowed_by_chat = {}
 _flood_wait_until = 0.0
@@ -112,7 +108,6 @@ def _is_transient(err) -> bool:
     return any(h in msg for h in _TRANSIENT_HINTS)
 
 
-# Indicador "enviando vídeo...": a action expira em ~5s, o loop renova até o fim.
 async def _chat_action_loop(bot, chat_id, action):
     try:
         while True:
@@ -166,7 +161,7 @@ async def send_with_retry(coro_factory, chat_id, what="envio", retries=3):
             wait = parse_flood_wait(e)
             if wait:
                 handle_flood_wait(wait)
-                continue  # flood não consome tentativa
+                continue
             if attempt < retries and _is_transient(e):
                 backoff = 2 ** attempt
                 print(f"⚠️ {what} falhou (rede), retry em {backoff}s: {str(e)[:120]}")
@@ -196,7 +191,7 @@ async def cookies_doc_handler(update, context):
         return
     doc = msg.document
     if not (doc.file_name or "").lower().endswith(".txt"):
-        return  # silencioso: não é cookies
+        return
 
     status = await msg.reply_text("🍪 Validando cookies...")
     try:
@@ -225,9 +220,8 @@ async def cookies_doc_handler(update, context):
             return
 
         dest = find_cookies()
-        # SUBSTITUIÇÃO total: apaga o atual + backups .bak e salva só o novo,
-        # filtrado p/ cookies do youtube (válidos/não-expirados). Nada de merge:
-        # o arquivo novo é a verdade, o resto é lixo.
+
+
         agora = int(time.time())
         try:
             yt = [c for c in all_c
@@ -295,7 +289,7 @@ def resize_thumb_file(path, max_side=320, max_kb=190):
         return path
     except Exception as e:
         print(f"⚠️ thumb resize falhou: {str(e)[:100]}")
-        return path  # tenta original mesmo assim
+        return path
 
 
 def has_aria2c() -> bool:
@@ -401,8 +395,8 @@ _TMP_BASE = _tmp_base()
 
 @functools.lru_cache(maxsize=1)
 def _has_impersonate() -> bool:
-    # não basta importar o curl_cffi: o yt-dlp só aceita as versões
-    # 0.5.10 e 0.10.x–0.16.x. Valida pelo próprio mapa de targets dele.
+
+
     try:
         from yt_dlp.networking._curlcffi import CurlCFFIRH
         from yt_dlp.networking.impersonate import ImpersonateTarget
@@ -459,14 +453,13 @@ def base_ydl_opts(extra=None) -> dict:
         'noprogress': True,
         'concurrent_fragment_downloads': N_FRAGMENTS,
         'buffersize': 4 * 1024 * 1024,
-        # VPS Oracle: IPv6 de datacenter vive com rota quebrada/lenta e trava
-        # o download em stall; força IPv4. Chunks de 10MB mitigam o throttle
-        # do YouTube no downloader nativo (quando o aria2c não assume).
+
+
         'force_ipv4': True,
         'http_chunk_size': 10 * 1024 * 1024,
         'user_agent': 'Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36',
-        # Deno resolve o challenge EJS do YouTube melhor que o Node;
-        # node fica de fallback. (Forçar só node quebrava vídeos com challenge novo.)
+
+
         'js_runtimes': {'deno': {}, 'node': {}},
         'extractor_args': {'youtube': {'player_client': ['android', 'web', 'mweb', 'web_embedded']}},
     }
@@ -590,7 +583,7 @@ async def _run_ffmpeg(cmd, timeout):
 
 
 async def _extract_info_async(url, opts, download):
-    # Cancelar o Future não encerra a thread: espere a saída antes de apagar os arquivos.
+
     stopped = _th.Event()
     snapshot = dict(opts)
 
@@ -656,14 +649,9 @@ def _first_entry(info):
     return info
 
 
-# --- Posts de FOTO (Instagram/X) ---
-# yt-dlp é só-vídeo nesses extratores: foto levanta "no video in this post"
-# (insta) ou "no video could be found" (X). O bot resolve por conta própria:
-# usa os thumbnails do extract ou busca as imagens via HTTP e envia foto/álbum.
-
 _PHOTO_POST_HINTS = (
-    "no video in this post",      # Instagram foto
-    "no video could be found",    # X/Twitter só-foto
+    "no video in this post",
+    "no video could be found",
     "is not a video",
 )
 
@@ -773,8 +761,8 @@ def _parse_images_from_html(page, limit=10):
                 u = html.unescape(m.group(1)).replace('\\/', '/').replace('\\u0026', '&')
                 if u.startswith('http') and u not in urls:
                     urls.append(u)
-        # JSON embutido do embed (carrossel): "display_url":"https://scontent..."
-        # (Instagram escapa / como \/ dentro do JSON embutido)
+
+
         for m in re.finditer(r'display_url\\*"\s*:\s*\\*"((?:[^"\\]|\\.)+)', page or ''):
             u = html.unescape(m.group(1)).replace('\\/', '/').replace('\\u0026', '&')
             if (u.startswith('http') and u not in urls
@@ -805,18 +793,18 @@ async def _get_page(url, cookies=None, referer=None, timeout=12):
 async def _insta_post_images(url, limit=10):
     m = re.search(r'instagram\.com/(?:p|reel|reels|tv)/([A-Za-z0-9_-]+)', url or '')
     code = m.group(1) if m else None
-    # Sem cookies aqui: o bot não usa sessão no Instagram (o embed é público).
+
     cookies = {}
     urls = []
     if code:
-        # embed público: funciona sem login e traz as fotos do carrossel
+
         page = await _get_page(f'https://www.instagram.com/p/{code}/embed/',
                                cookies=cookies, referer='https://www.instagram.com/')
         urls = _parse_images_from_html(page, limit)
     if not urls:
         page = await _get_page(url, cookies=cookies, referer='https://www.instagram.com/')
         urls = _parse_images_from_html(page, limit)
-    # embed mistura avatar/logo: prefere CDN de mídia
+
     cdn = [u for u in urls if 'scontent' in u or 'fbcdn' in u]
     return (cdn or urls)[:limit]
 
@@ -847,8 +835,8 @@ async def _x_post_images(url, limit=10):
                 pass
     page = await _get_page(url, referer='https://x.com/')
     urls = _parse_images_from_html(page, limit)
-    # página de erro/login do X traz avatar/logo (profile_images/abs.twimg):
-    # foto de tweet real vem de pbs.twimg.com/media ou card_img
+
+
     junk = ('profile_images', 'abs.twimg.com', 'twitter-icons', 'default_profile')
     return [u for u in urls if not any(j in u for j in junk)][:limit]
 
@@ -1012,7 +1000,7 @@ def _pick_format(info, cap_h, can_merge):
             return False
         return bool((f.get('url') or '').startswith('http'))
 
-    # 1) progressivo mp4 COM áudio (sem merge ffmpeg)
+
     prog = [f for f in fmts if _ok(f, True)]
     if prog:
         f = max(prog, key=lambda x: (x.get('ext') == 'mp4', x.get('height') or 0,
@@ -1026,7 +1014,7 @@ def _pick_format(info, cap_h, can_merge):
                 + (f'[height<={cap_h}]' if cap_h > 0 else ''))
         return spec, 'progressivo (fallback)', 0.0
 
-    # 2) merge: melhor vídeo-only + melhor áudio
+
     vids = [f for f in fmts if _ok(f, False)
             and (f.get('acodec') or 'none') == 'none']
     auds = [f for f in fmts
@@ -1165,9 +1153,8 @@ async def _process_download(update, context, url, status_msg, mode, resolution,
             low = (last_err or "").lower()
             if "instagram" in low and ("video info extraction failed" in low
                                        or "http error 400" in low):
-                # API do Instagram recusou (HTTP 400). O bot roda SEM cookies
-                # no Instagram (só YouTube usa cookies): post público baixa
-                # anônimo; privado/restrito ou IP limitado não baixam.
+
+
                 msg += ("\n\n📸 Instagram recusou a extração (HTTP 400). "
                         "O bot não usa login no Instagram — se o post é público, "
                         "tente de novo em alguns minutos (limite da rede); "
@@ -1188,7 +1175,7 @@ async def _process_download(update, context, url, status_msg, mode, resolution,
                             "ou limite sem login).\nComo resolver: exporte o `cookies.txt` LOGADO em "
                             "instagram.com (extensão 'Get cookies.txt LOCALLY') e me mande no privado — "
                             "o bot mescla com os do YouTube e vale na hora.")
-            # \bbot\b (não substring): evita falso positivo em palavras como "both".
+
             elif "sign in" in low or re.search(r"\bbot\b", low) or "login" in low or "cookies" in low:
                 msg += "\n\n🍪 YouTube pediu login. Crie/atualize o arquivo `cookies.txt` (exporte do navegador logado) e tente de novo."
             elif "signature" in low or "challenge" in low or "reload" in low or "javascript" in low or "ejs" in low:
@@ -1206,24 +1193,20 @@ async def _process_download(update, context, url, status_msg, mode, resolution,
                 pass
             stop_action()
 
-        # ÁUDIO = fase única: pula a extração prévia (poupa ~5s de challenge
-        # EJS por música). Formato genérico m4a + teto de 60MB que aborta o
-        # download antes de estourar o limite do Telegram (fail-fast sem a fase 1).
-        # VÍDEO = duas fases (escolha de resolução + fail-fast de tamanho).
+
         last_err = ""
         info = None
         t_extract = 0.0
-        usar_cookies = False  # config vencedora da FASE 1, herdada pela FASE 2
+        usar_cookies = False
         spec = 'bestaudio[ext=m4a]/bestaudio/best'
-        # Sessão logada costuma ser recusada enquanto o path anônimo passa:
-        # tenta SEM cookies primeiro, COM depois. Instagram nunca usa cookies
-        # (pode_usar_cookies trava p/ proteger contas).
+
+
         pode_cookies = pode_usar_cookies(url)
         _cookie_path = find_cookies()
         if mode == 'audio':
             print(f"📦 áudio direto (fase única) | url={url}")
         else:
-            # FASE 1 — extrai metadados SEM baixar.
+
             for attempt in (1, 2):
                 opts1 = base_ydl_opts()
                 if attempt == 1:
@@ -1241,7 +1224,7 @@ async def _process_download(update, context, url, status_msg, mode, resolution,
                     last_err = str(e)[:500]
                     print(f"Extração falhou (tent. {attempt}): {last_err[:150]}")
                     if 'impersonate' in last_err.lower():
-                        # curl_cffi incompatível com o yt-dlp: desliga e segue sem
+
                         disable_impersonate()
                         print("⚠️ impersonate indisponível — extrações seguem sem ele")
                         continue
@@ -1249,7 +1232,7 @@ async def _process_download(update, context, url, status_msg, mode, resolution,
 
             if not info:
                 if _is_photo_post_err(last_err):
-                    # yt-dlp é só-vídeo no insta/X: foto cai no fallback de FOTOS
+
                     await _send_post_photos(
                         context, chat_id, status_msg, title_hint, url, None,
                         stop_action)
@@ -1259,7 +1242,7 @@ async def _process_download(update, context, url, status_msg, mode, resolution,
 
             t_extract = time.time() - t0
 
-            # carrossel/post sem NENHUM vídeo: envia as fotos em vez de falhar
+
             photo_urls = _collect_photo_urls(info)
             if photo_urls and not _info_has_video(info):
                 try:
@@ -1288,14 +1271,14 @@ async def _process_download(update, context, url, status_msg, mode, resolution,
                 dur0 = 0
             print(f"📦 formato escolhido: {desc} ~{est_mb:.1f}MB p/ modo={mode} | url={url}")
 
-            # Fail-fast ANTES de baixar.
+
             if est_mb > MAX_UPLOAD_MB and not _fits_budget(est_mb, dur0, mode):
                 await edit_status(status_msg,
                     f"❌ Grande demais (~{est_mb:.0f}MB > {MAX_UPLOAD_MB}MB) mesmo comprimindo.")
                 stop_action()
                 return
 
-        # FASE 2 — download único no formato já escolhido.
+
         ydl_opts = base_ydl_opts({
             'outtmpl': os.path.join(tmpdir, 'media.%(ext)s'),
             'progress_hooks': [progress],
@@ -1303,13 +1286,13 @@ async def _process_download(update, context, url, status_msg, mode, resolution,
             'format': spec,
         })
         if not usar_cookies:
-            # Vencedora da FASE 1 foi anônima (ou modo áudio, que pula a
-            # FASE 1): começa sem cookies; a FASE 2 tenta com se falhar.
+
+
             ydl_opts.pop('cookiefile', None)
             if pode_cookies:
                 print("🔁 download anônimo primeiro (cookies na reserva)")
         if mode == 'audio':
-            # teto (limite − 5MB) que aborta áudio longo antes de desperdiçar banda (sem fase 1)
+
             ydl_opts['max_filesize'] = (MAX_UPLOAD_MB - 5) * 1024 * 1024
 
         if has_aria2c() and os.getenv("USE_ARIA2", "1") == "1":
@@ -1330,12 +1313,12 @@ async def _process_download(update, context, url, status_msg, mode, resolution,
                 last_err = str(e)[:500]
                 if attempt == 1:
                     if 'cookiefile' in ydl_opts:
-                        # Falhou COM cookies → tenta anônimo.
+
                         ydl_opts.pop('cookiefile', None)
                         print("🔁 download 2ª tentativa sem cookies (path anônimo)")
                         continue
                     elif pode_cookies:
-                        # Falhou anônimo → tenta com cookies (privado/login-wall).
+
                         ydl_opts['cookiefile'] = _cookie_path
                         print("🔁 download 2ª tentativa com cookies")
                         continue
@@ -1355,7 +1338,7 @@ async def _process_download(update, context, url, status_msg, mode, resolution,
             return
 
         if mode == 'audio' and info is None:
-            # fase única: metadados (título, capa, uploader) vêm do próprio download
+
             info = _first_entry(dl_info)
 
         t_download = time.time() - t0 - t_extract
@@ -1374,8 +1357,8 @@ async def _process_download(update, context, url, status_msg, mode, resolution,
             await edit_status(status_msg, "❌ Download vazio (nada foi baixado).")
             stop_action()
             return
-        # Guarda contra formato lixo (ex. storyboard .mhtml enviado como áudio):
-        # falha explícita em vez de mandar arquivo quebrado sem som.
+
+
         _bad_ext = os.path.splitext(temp_file)[1].lower() in (
             '.mhtml', '.html', '.json', '.txt', '.xml')
         if _bad_ext:
@@ -1406,8 +1389,8 @@ async def _process_download(update, context, url, status_msg, mode, resolution,
 
                 final_mp3 = os.path.join(tmpdir, f"{safe_file_name(title)[:80] or 'audio'}.mp3")
                 nth = str(min(12, os.cpu_count() or 8))
-                # libshine codifica MP3 ~3-5x mais rápido que o libmp3lame
-                # (single-thread); lame fica de fallback se o ffmpeg não tiver shine.
+
+
                 if _tem_encoder('libshine'):
                     acodec = ['-c:a', 'libshine', '-b:a', '128k']
                     codec_nome = 'shine'
@@ -1466,8 +1449,8 @@ async def _process_download(update, context, url, status_msg, mode, resolution,
                 has_thumb = bool(thumb_path and os.path.exists(thumb_path))
 
                 async def _send_audio():
-                    # stream do disco a cada tentativa: retry consome o stream, e
-                    # o arquivo (até ~1900MB no LOCAL_API) nunca vai inteiro p/ RAM
+
+
                     with ExitStack() as st:
                         f = st.enter_context(open(final_path, "rb"))
                         audio_in = InputFile(f, filename=os.path.basename(final_path),
@@ -1508,7 +1491,7 @@ async def _process_download(update, context, url, status_msg, mode, resolution,
 
                 m = await send_with_retry(_send_video, chat_id, "envio vídeo")
                 await _marca_tempo(m, t0, t_dl)
-            # alimenta o cache do fastpath: próx. vez é instantâneo
+
             try:
                 from media.fastpath import set_cached
                 if mode == 'audio' and getattr(m, 'audio', None):

@@ -165,7 +165,7 @@ async def cmd_restaurar(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         tg = await context.bot.get_file(doc.file_id)
         dest = os.path.join(BASE_ROT, pasta, doc.file_name) if pasta != "." else os.path.join(BASE_ROT, doc.file_name)
-        # Só toca no banco ativo após baixar e validar o arquivo completo.
+
         with tempfile.TemporaryDirectory(prefix="bot-restore-") as tmpdir:
             backup = os.path.join(tmpdir, doc.file_name)
             await tg.download_to_drive(backup)
@@ -197,7 +197,7 @@ async def limpeza_diaria():
             sz = _vacuum(p)
             if sz >= 0:
                 res[os.path.basename(p)] = sz
-        # Oracle/VM: limpa sobras do RAM-disk (download interrompido) >24h
+
         try:
             tmpd = (os.getenv("BOT_TMPDIR") or "/dev/shm/bot-tmp").strip()
             if os.path.isdir(tmpd):
@@ -351,7 +351,7 @@ async def cmd_atualizar(update: Update, context: ContextTypes.DEFAULT_TYPE):
                                    disable_web_page_preview=True)
             return
         resumo = _resumir_pull(log)
-        # instala deps novas antes de reiniciar (senão o restart quebra)
+
         await status.edit_text(f"✅ Atualizado: {resumo}\n\n📦 Instalando dependências...",
                                disable_web_page_preview=True)
         try:
@@ -474,7 +474,7 @@ async def rotina_loop(app):
                             pass
 
             if len(enviados) > 200:
-                # poda dias antigos (clear geral duplicaria os posts de hoje)
+
                 enviados = {e for e in enviados if len(e) > 1 and e[1] == dia}
         except Exception as e:
             print(f"Erro rotina: {e}")

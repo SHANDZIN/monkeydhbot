@@ -84,7 +84,7 @@ async def on_startup(app):
         await api_selftest()
 
 async def on_shutdown(app):
-    # Tarefas criadas no post_init não são aguardadas por Application.stop().
+
     tasks = app.bot_data.pop("_background_tasks", [])
     for task in tasks:
         task.cancel()
@@ -172,8 +172,8 @@ def main():
     app.add_handler(CommandHandler("yt", cmd_yt))
     app.add_handler(CallbackQueryHandler(gsm_callback, pattern=r"^gsm_"))
     app.add_handler(CallbackQueryHandler(youtube_button_handler))
-    # "!d" não é comando do Telegram (só "/"), então é atalho de texto.
-    # Antes do auto_dl (que também casaria com TEXT) para não cair nele.
+
+
     app.add_handler(MessageHandler(filters.Regex(r"^!d(\s|$)"), cmd_gsm))
     app.add_handler(MessageHandler(
         filters.Document.ALL & filters.ChatType.PRIVATE, cookies_doc_handler))

@@ -24,7 +24,7 @@ HEADERS = {
     "referer": "https://m.gsmarena.com",
 }
 
-# sid -> {results, owner, ts}, expira em 15min
+
 _searches = {}
 
 
@@ -165,7 +165,7 @@ def _keyboard(results, owner, sid, page):
     page = min(max(1, page), pages)
     chunk = results[(page - 1) * PER_PAGE:page * PER_PAGE]
     rows, row = [], []
-    # callback leva o ÍNDICE (curto), não o slug (callback_data limita a 64 bytes)
+
     for i, d in enumerate(chunk):
         idx = (page - 1) * PER_PAGE + i
         row.append(InlineKeyboardButton(d["name"][:30],
@@ -190,7 +190,7 @@ def _keyboard(results, owner, sid, page):
 async def cmd_gsm(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.message or not update.effective_user:
         return
-    # Só o atalho "!d <modelo>" (não há comando /gsm).
+
     m = re.match(r"^!d\s+(.+)$", (update.message.text or "").strip(), re.S)
     query = m.group(1).strip() if m else ""
     if not query:
@@ -200,7 +200,7 @@ async def cmd_gsm(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         results = await search_device(query)
     except Exception as e:
-        # sem Markdown: texto de exceção cru quebra o parse de entidades
+
         err = "⏳ GSMArena limitou as buscas (429). Tente novamente em alguns minutos." \
             if "ratelimit" in str(e) else f"❌ Erro ao buscar: {str(e)[:150]}"
         await status.edit_text(err)
@@ -221,7 +221,7 @@ async def cmd_gsm(update: Update, context: ContextTypes.DEFAULT_TYPE):
     _searches[sid] = {"results": results, "owner": update.effective_user.id,
                       "ts": time.time()}
     kb, _ = _keyboard(results, update.effective_user.id, sid, 1)
-    # sem parse_mode: o texto da busca vem do usuário (* _ ` [ quebram o Markdown)
+
     await status.edit_text(f"📱 {len(results)} aparelhos para \"{query}\":",
                            reply_markup=kb)
 

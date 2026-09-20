@@ -28,7 +28,7 @@ ORDER = ("yt", "kang", "jogar", "d")
 
 FOOTER = "\n\n➕ <b>/dolar</b> cotações • <b>/clima cidade</b> tempo"
 
-# (chat_id, message_id) -> owner (trava os botões p/ quem pediu, igual /yt e !d)
+
 _owners = {}
 
 

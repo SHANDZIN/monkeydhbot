@@ -99,7 +99,7 @@ def resize_static(raw: bytes) -> bytes:
     out = io.BytesIO()
     img.save(out, "WEBP", lossless=True)
     if out.tell() > 450 * 1024:
-        # foto ruidosa: lossless estoura o teto de 512KB do Telegram → lossy
+
         out = io.BytesIO()
         img.save(out, "WEBP", quality=80, method=6)
     return out.getvalue()
@@ -109,7 +109,7 @@ def video_to_webm(inp: str, out: str):
     """Converte p/ sticker .webm ≤256KB (escada de perfis até caber)."""
     profiles = [(30, "500k"), (24, "350k"), (20, "280k"),
                 (15, "180k"), (10, "120k")]
-    # Ampere 4c: libvpx-vp9 escala bem com threads + row-mt.
+
     nth = str(max(1, min(8, os.cpu_count() or 4)))
     last = 0
     for fps, bitrate in profiles:
@@ -316,8 +316,8 @@ async def _sync_user_packs(bot, user, me, pack_type: str, src=None):
         return (name, len(sts))
 
     async def _with_source(packs):
-        # Um pack personalizado novo também pode ser aprendido quando já há
-        # outros packs conhecidos. Só o add confirma que pertence ao usuário.
+
+
         if src and all(name != src for name, _count in packs):
             source = await _check(src)
             if source and source[1] < 120:
@@ -332,7 +332,7 @@ async def _sync_user_packs(bot, user, me, pack_type: str, src=None):
     if valid:
         return await _with_source(valid)
 
-    # nada válido (db vazio ou só linhas mortas): redescobre em paralelo
+
     uname = _clean_username(getattr(user, "username", None))
     prefix = "v" if pack_type == "video" else "a"
     probes = []
@@ -356,8 +356,8 @@ async def _sync_user_packs(bot, user, me, pack_type: str, src=None):
         sts = getattr(s, "stickers", None) or []
         if len(sts) >= 120 or not _set_matches_type(s, pack_type):
             return None
-        # O nome pode ter pertencido a outro usuário antes de uma troca de
-        # username; só persista após add_sticker_to_set confirmar a posse.
+
+
         return (name, len(sts))
 
     found = await asyncio.gather(*[_probe(p) for p in uniq], return_exceptions=True)
@@ -445,7 +445,7 @@ async def _steal_loop(bot, user, me, pack_type: str, title, emoji, mk, extra_fir
             if not _is_not_found_error(e):
                 continue
             if is_legacy:
-                continue  # nunca cria pack novo com id
+                continue
             if first_free is None:
                 first_free = pack_name
             continue
@@ -458,7 +458,7 @@ async def _steal_loop(bot, user, me, pack_type: str, title, emoji, mk, extra_fir
         except Exception as e:
             if (_is_not_found_error(e) or _is_occupied_error(e)
                     or _is_full_error(e)):
-                del_pack(user.id, pack_type, pack_name)  # dono diferente/sumiu/encheu
+                del_pack(user.id, pack_type, pack_name)
                 continue
             raise
         try:
@@ -659,7 +659,7 @@ async def cmd_kang(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await status.edit_text("❌ Tipo de mídia não suportado.")
             return
 
-        # Emoji do /kang tem prioridade sobre o da mídia
+
         cmd_emo = extract_emojis(" ".join(context.args or []))
         if cmd_emo:
             emoji = cmd_emo[0]
@@ -681,7 +681,7 @@ async def cmd_kang(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         if not usable:
             if valid:
-                # conhecidos, todos cheios: cria novo automaticamente
+
                 name = await _create_new(bot, user, me, pack_type, emoji, mk)
                 if not name:
                     await status.edit_text(
@@ -692,7 +692,7 @@ async def cmd_kang(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     parse_mode="HTML",
                     reply_markup=_done_kb(name))
                 return
-            # cego (nada conhecido): pergunta em vez de sair criando pack
+
             _remember_pending(status.chat_id, status.message_id, {
                 "user_id": user.id,
                 "packs": [],
@@ -740,7 +740,7 @@ async def cmd_kang(update: Update, context: ContextTypes.DEFAULT_TYPE):
             except Exception:
                 pass
             return
-        # o Telegram exige /start no PV p/ criar pack (PEER_ID_INVALID)
+
         if "PEER_ID_INVALID" in str(e):
             try:
                 username = (me.username if me and me.username
@@ -868,7 +868,7 @@ async def callback_kang(update: Update, context: ContextTypes.DEFAULT_TYPE):
             known_pack = bool(src0 and chosen == src0 and any(
                 t == pack_type and n == chosen for t, n, _ in list_packs(user.id)))
             if known_pack and fid0 and await _sticker_no_set(bot, src0, fid0):
-                # Só evita o add quando a posse já foi confirmada anteriormente.
+
                 tc0 = next((c for n, c in packs if n == chosen), 0)
                 save_pack(user.id, pack_type, chosen, tc0)
                 await query.edit_message_text(
@@ -876,7 +876,7 @@ async def callback_kang(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     parse_mode="HTML",
                     reply_markup=_done_kb(chosen))
                 return
-            # revalida o escolhido: pack apagado depois do menu sai da lista
+
             try:
                 s0 = await bot.get_sticker_set(chosen)
                 vivos = len(getattr(s0, "stickers", None) or [])
@@ -886,8 +886,8 @@ async def callback_kang(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     del_pack(user.id, pack_type, chosen)
             if vivos < 0 or vivos >= 120:
                 pend["packs"] = [(n, c) for n, c in packs if n != chosen]
-                # o pending foi dado como pop lá em cima: re-registra,
-                # senão o menu reexibido volta com botões mortos
+
+
                 if not pend["packs"]:
                     await query.edit_message_text(
                         "❌ Esse pack foi apagado ou ficou cheio. Mande /kang de novo.")

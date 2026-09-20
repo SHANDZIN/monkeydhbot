@@ -68,8 +68,8 @@ class JogoDaForca:
             return "Jogo encerrado. Use /jogar para começar um novo jogo."
 
         palavra_oculta = ""
-        # por caractere original (não zip com a forma normalizada: NFD pode
-        # encolher a palavra e esconder letras p/ sempre)
+
+
         for ch in self.palavra_secreta:
             norm = self._normalizar(ch)
             alfas = [c for c in norm if c.isalpha()]

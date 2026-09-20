@@ -63,7 +63,7 @@ def set_cached(url, file_id, kind="video"):
             file_id = json.dumps(file_id)
         conn = _db()
         try:
-            # limpa expirados junto
+
             conn.execute("DELETE FROM cache WHERE ts < ?", (time.time() - CACHE_TTL,))
             conn.execute(
                 "INSERT INTO cache (url, file_id, kind, ts) VALUES (?,?,?,?) "
@@ -131,8 +131,8 @@ def _extract_direct_sync(url, cookiefile=None):
     if not info:
         return None
     fmts = info.get("formats") or []
-    # Se há lista de formatos, EXIGE mp4 progressivo com áudio.
-    # Retornar URL video-only (vcodec sem acodec) = vídeo mudo no Telegram.
+
+
     if fmts:
         best = None
         for f in fmts:
@@ -142,18 +142,18 @@ def _extract_direct_sync(url, cookiefile=None):
             if f.get("vcodec") in (None, "none"):
                 continue
             if f.get("acodec") in (None, "none"):
-                continue  # sem áudio — pula
+                continue
             score = (f.get("ext") == "mp4", f.get("height") or 0)
             if best is None or score > best[0]:
                 best = (score, u)
         if best:
             return best[1]
-        return None  # só tem DASH separado → deixa p/ o worker lento (merge ffmpeg)
-    # sem lista de formatos: usa url direta
+        return None
+
     direct = info.get("url") or ""
     if direct.startswith("http") and ".m3u8" not in direct:
         return direct
-    # playlist curta (carrossel): pega primeiro item progressivo com áudio
+
     entries = info.get("entries")
     if entries:
         for e in entries:
@@ -191,8 +191,8 @@ async def get_direct_url(url, cookiefile=None):
         if play:
             return play
     loop = asyncio.get_running_loop()
-    # Anônimo primeiro (sessão logada vive recusada); com cookies depois.
-    # Instagram nunca usa cookies (só YouTube).
+
+
     try:
         direct = await asyncio.wait_for(
             loop.run_in_executor(None, _extract_direct_sync, url, None),
@@ -252,8 +252,7 @@ async def try_fast_send(msg, url):
         except Exception:
             pass
 
-    # og:image também é a capa de um vídeo. Fotos sem URL direta seguem
-    # para o worker, que só usa esse fallback após identificar um post de fotos.
+
     cookiefile = None
     for p in (os.path.join(BASE, "cookies.txt"),
               os.path.normpath(os.path.join(BASE, "..", "cookies.txt"))):

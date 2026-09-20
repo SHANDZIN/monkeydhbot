@@ -24,7 +24,7 @@ from media.fastpath import get_cached_kind
 load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".env"), override=True)
 YOUTUBE_API_KEY = (os.getenv("YOUTUBE_API_KEY") or "").strip().strip("'\"")
 
-_SEARCH_TTL = 1800  # sessão de busca expira em 30min
+_SEARCH_TTL = 1800
 
 
 def _sweep_searches(user_data):
@@ -109,7 +109,7 @@ async def api_selftest():
 
 async def cmd_yt(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.effective_user:
-        return  # post de canal vinculado: sem usuário
+        return
     user_id = update.effective_user.id
     now = time.time()
 
@@ -373,7 +373,7 @@ async def youtube_button_handler(update: Update, context: ContextTypes.DEFAULT_T
             res = data[3] if len(data) > 3 else "720"
             chat_id = update.effective_chat.id
 
-            # cache file_id: reenvio instantâneo
+
             fid = get_cached_kind(url, mode)
             if fid:
                 try:
@@ -389,9 +389,9 @@ async def youtube_button_handler(update: Update, context: ContextTypes.DEFAULT_T
                     await query.answer("⚡ Do cache!")
                     return
                 except Exception:
-                    pass  # file_id morto — segue p/ download
+                    pass
 
-            # fail-fast de tamanho é dentro do worker (antes de baixar)
+
             active_downloads.add((url, mode))
             try:
                 await query.edit_message_caption("⚡ Na fila! Aguarde o download. 🙏")
