@@ -1,7 +1,9 @@
+import asyncio
 import httpx
 import os
 import re
 import sqlite3
+import time
 from telegram import Update
 from telegram.ext import ContextTypes
 from telegram.helpers import escape_markdown
@@ -44,31 +46,105 @@ def clima_chats():
         conn.close()
 
 
-async def moedas_texto():
-    try:
-        async with httpx.AsyncClient(timeout=15) as client:
-            r = await client.get("https://economia.awesomeapi.com.br/json/last/USD-BRL,EUR-BRL,BTC-BRL,ETH-BRL")
+_MOEDAS_CACHE = {"ts": 0.0, "texto": None}
+MOEDAS_TTL = 15 * 60  # cotações valem 15min (evita 429 da API)
+
+
+async def _moedas_awesome():
+    """Fonte primária: AwesomeAPI (moedas + crypto, com variação)."""
+    url = "https://economia.awesomeapi.com.br/json/last/USD-BRL,EUR-BRL,BTC-BRL,ETH-BRL"
+    async with httpx.AsyncClient(timeout=15) as client:
+        try:
+            r = await client.get(url)
             r.raise_for_status()
-            d = r.json()
-        u, e, b, t = d["USDBRL"], d["EURBRL"], d["BTCBRL"], d["ETHBRL"]
+        except httpx.HTTPStatusError as e:
+            if e.response.status_code != 429:
+                raise
+            espera = 5
+            try:
+                espera = max(1, min(20, int(e.response.headers.get("retry-after", 5))))
+            except (ValueError, TypeError):
+                pass
+            await asyncio.sleep(espera)
+            r = await client.get(url)
+            r.raise_for_status()
+        d = r.json()
+    u, e, b, t = d["USDBRL"], d["EURBRL"], d["BTCBRL"], d["ETHBRL"]
+
+    def var(x):
+        try:
+            v = float(x.get("pctChange", 0))
+        except (ValueError, TypeError):
+            v = 0
+        return f"{'🔺' if v >= 0 else '🔻'} {v:+.2f}%"
+
+    return (
+        "💵 **Cotações**\n\n"
+        f"🇺🇸 Dólar: R$ {float(u['bid']):,.2f} {var(u)}\n"
+        f"🇪🇺 Euro: R$ {float(e['bid']):,.2f} {var(e)}\n"
+        f"₿ BTC: R$ {float(b['bid']):,.2f} {var(b)}\n"
+        f"Ξ ETH: R$ {float(t['bid']):,.2f} {var(t)}"
+    ).replace(",", "X").replace(".", ",").replace("X", ".")
+
+
+async def _moedas_reserva():
+    """Fonte reserva (sem chave): er-api p/ fiat + Binance p/ crypto em BRL."""
+    async with httpx.AsyncClient(timeout=15) as client:
+        f = await client.get("https://open.er-api.com/v6/latest/USD")
+        f.raise_for_status()
+        fx = (f.json() or {}).get("rates") or {}
+        usd = float(fx.get("BRL") or 0)
+        eur = float(fx.get("EUR") or 0)
+        if not usd or not eur:
+            raise ValueError("câmbio incompleto")
+        b = await client.get(
+            "https://api.binance.com/api/v3/ticker/24hr",
+            params={"symbols": '["BTCBRL","ETHBRL"]'})
+        b.raise_for_status()
+        tick = {t.get("symbol"): t for t in b.json() if isinstance(t, dict)}
+        btc = tick.get("BTCBRL") or {}
+        eth = tick.get("ETHBRL") or {}
+        if not btc.get("lastPrice") or not eth.get("lastPrice"):
+            raise ValueError("crypto incompleto")
 
         def var(x):
             try:
-                v = float(x.get("pctChange", 0))
+                v = float(x.get("priceChangePercent", 0))
             except (ValueError, TypeError):
                 v = 0
             return f"{'🔺' if v >= 0 else '🔻'} {v:+.2f}%"
 
         return (
-            "💵 **Cotações**\n\n"
-            f"🇺🇸 Dólar: R$ {float(u['bid']):,.2f} {var(u)}\n"
-            f"🇪🇺 Euro: R$ {float(e['bid']):,.2f} {var(e)}\n"
-            f"₿ BTC: R$ {float(b['bid']):,.2f} {var(b)}\n"
-            f"Ξ ETH: R$ {float(t['bid']):,.2f} {var(t)}"
+            "💵 **Cotações** (reserva)\n\n"
+            f"🇺🇸 Dólar: R$ {usd:,.2f}\n"
+            f"🇪🇺 Euro: R$ {usd / eur:,.2f}\n"
+            f"₿ BTC: R$ {float(btc['lastPrice']):,.2f} {var(btc)}\n"
+            f"Ξ ETH: R$ {float(eth['lastPrice']):,.2f} {var(eth)}"
         ).replace(",", "X").replace(".", ",").replace("X", ".")
+
+
+async def moedas_texto():
+    agora = time.time()
+    fresca = _MOEDAS_CACHE["texto"]
+    if fresca and agora - _MOEDAS_CACHE["ts"] < MOEDAS_TTL:
+        return fresca
+    texto = None
+    try:
+        texto = await _moedas_awesome()
     except Exception as e:
-        print(f"dolar: falhou ({type(e).__name__}: {str(e)[:150]})")
-        return None
+        print(f"dolar: primária falhou ({type(e).__name__}: {str(e)[:150]})")
+    if texto is None:
+        try:
+            texto = await _moedas_reserva()
+        except Exception as e:
+            print(f"dolar: reserva falhou ({type(e).__name__}: {str(e)[:150]})")
+    if texto is not None:
+        _MOEDAS_CACHE.update(ts=agora, texto=texto)
+        return texto
+    if fresca:
+        return fresca + "\n\n⚠️ API instável agora — última cotação salva."
+    print("dolar: sem cache e sem API")
+    return None
 
 
 async def cmd_dolar(update: Update, context: ContextTypes.DEFAULT_TYPE):
