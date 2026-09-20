@@ -177,11 +177,12 @@ async def send_with_retry(coro_factory, chat_id, what="envio", retries=3):
 
 
 async def cookies_doc_handler(update, context):
-    """Restore reverso: recebe cookies.txt no PV e ativa na hora.
+    """Troca o cookies.txt: recebe o novo no PV e SUBSTITUI tudo.
 
     Só documento .txt no privado (e só o dono: OWNER_ID ou ADMIN_ID no .env).
-    Valida formato Netscape + conta cookies do youtube, rotaciona o
-    antigo p/ .bak e limpa o cache do cookies_status().
+    Valida formato Netscape, mantém SÓ cookies do youtube (o resto, ex.
+    instagram, é descartado — o bot não usa cookies fora do YouTube),
+    apaga o arquivo atual + backups .bak e salva só o novo. Vale na hora.
     """
     msg = update.message
     if not msg or not msg.document:
@@ -219,99 +220,55 @@ async def cookies_doc_handler(update, context):
                 pass
         if not all_c:
             await status.edit_text(
-                "❌ Arquivo sem cookies. Exporte logado no youtube.com ou instagram.com "
+                "❌ Arquivo sem cookies. Exporte logado no youtube.com "
                 "(extensão 'Get cookies.txt LOCALLY').")
             return
 
         dest = find_cookies()
-        # mescla com o atual: cookies do youtube + instagram convivem no mesmo arquivo.
-        # expirados são podados a cada merge, então o arquivo não cresce sem limite.
+        # SUBSTITUIÇÃO total: apaga o atual + backups .bak e salva só o novo,
+        # filtrado p/ cookies do youtube (válidos/não-expirados). Nada de merge:
+        # o arquivo novo é a verdade, o resto é lixo.
         agora = int(time.time())
         try:
-            velhos = []
-            if os.path.exists(dest):
+            yt = [c for c in all_c
+                  if _cookie_vivo(c, agora) and 'youtube' in (c.domain or '').lower()]
+            descartados = len(all_c) - len(yt)
+            if not yt:
+                await status.edit_text(
+                    "❌ Nenhum cookie válido do youtube nesse arquivo. "
+                    "Exporte com youtube.com aberto e logado.")
+                return
+            d = os.path.dirname(dest) or "."
+            prefix = os.path.basename(dest)
+            try:
+                nomes = os.listdir(d)
+            except Exception:
+                nomes = []
+            for f in [prefix] + [x for x in nomes if x.startswith(prefix + ".bak.")]:
+                p = os.path.join(d, f)
                 try:
-                    jar_old = http.cookiejar.MozillaCookieJar(dest)
-                    jar_old.load(ignore_discard=True, ignore_expires=True)
-                    velhos = list(jar_old)
+                    if os.path.isfile(p):
+                        os.unlink(p)
                 except Exception:
                     pass
             jar = http.cookiejar.MozillaCookieJar(dest)
-            for c in velhos + all_c:
+            for c in yt:
                 try:
-                    if _cookie_vivo(c, agora):
-                        jar.set_cookie(c)
+                    jar.set_cookie(c)
                 except Exception:
                     pass
-            if os.path.exists(dest):
-                os.replace(dest, dest + f".bak.{int(time.time())}")
-                baks = sorted(
-                    f for f in os.listdir(os.path.dirname(dest) or ".")
-                    if f.startswith(os.path.basename(dest) + ".bak."))
-                for old in baks[:-2]:
-                    try:
-                        os.unlink(os.path.join(os.path.dirname(dest) or ".", old))
-                    except Exception:
-                        pass
             jar.save(dest, ignore_discard=True, ignore_expires=True)
         except Exception as e:
             await status.edit_text(f"❌ Não consegui salvar os cookies (`{str(e)[:120]}`).")
             return
         _cookies_cache.clear()
-        total, yt, ig = _count_cookies(dest) or (0, 0, 0)
-        podados = len(velhos) + len(all_c) - total
-        warn = ""
-        if yt == 0:
-            warn += "\n⚠️ NENHUM cookie do youtube — exporte com youtube.com aberto e logado."
-        if ig == 0:
-            warn += "\nℹ️ Sem cookies do instagram — posts/fotos privados do insta podem falhar."
-        extra = f" ({podados} expirados removidos)" if podados > 0 else ""
+        extra = f" ({descartados} descartados: expirados ou não-youtube)" if descartados > 0 else ""
         await status.edit_text(
-            f"✅ cookies.txt atualizado ({total} cookies: {yt} youtube, {ig} instagram).{extra}{warn}\n"
-            f"Mesclado com os anteriores, vale na hora, sem reiniciar.")
+            f"✅ cookies.txt substituído ({len(yt)} cookies do youtube).{extra}\n"
+            f"Vale na hora, sem reiniciar.")
     except Exception as e:
         await status.edit_text(
             f"❌ Cookies inválidos (`{str(e)[:120]}`). Precisa ser Netscape, não JSON.")
-
-
-async def cmd_limparcookies(update, context):
-    """Apaga cookies.txt (+ backups .bak) e limpa o cache. Só o dono."""
-    msg = update.message
-    if not msg:
-        return
-    try:
-        owner = int(os.getenv("OWNER_ID") or os.getenv("ADMIN_ID") or 0)
-    except (ValueError, TypeError):
-        owner = 0
-    if not update.effective_user or not owner or update.effective_user.id != owner:
-        await msg.reply_text("🔒 Somente o dono pode limpar os cookies (OWNER_ID no .env).")
-        return
-    dest = find_cookies()
-    d = os.path.dirname(dest) or "."
-    prefix = os.path.basename(dest)
-    try:
-        nomes = os.listdir(d)
-    except Exception:
-        nomes = []
-    antes = _count_cookies(dest)
-    removidos = 0
-    for f in [prefix] + sorted(x for x in nomes if x.startswith(prefix + ".bak.")):
-        p = os.path.join(d, f)
-        try:
-            if os.path.isfile(p):
-                os.unlink(p)
-                removidos += 1
-        except Exception:
-            pass
-    _cookies_cache.clear()
-    if removidos == 0:
-        await msg.reply_text("🍪 Já estava sem cookies.")
-        return
-    detalhe = f" ({antes[0]} cookies: {antes[1]} youtube, {antes[2]} instagram)" if antes else ""
-    await msg.reply_text(
-        f"🧹 Cookies apagados{detalhe} — {removidos} arquivo(s) removidos.\n"
-        f"Mande um `cookies.txt` novo no meu privado quando quiser.",
-        parse_mode='Markdown')
 
 
 def truncate_caption(text, limit=1024):
@@ -394,7 +351,7 @@ def cookies_status() -> str:
         st = os.stat(found)
         key = (found, st.st_mtime, st.st_size)
     except OSError:
-        return "ausente — bot vai sem login (YouTube limita qualidade, Instagram falha)"
+        return "ausente — bot vai sem login (YouTube pode limitar, Instagram é anônimo)"
     if key in _cookies_cache:
         return _cookies_cache[key]
     total, yt, ig = _count_cookies(found) or (0, 0, 0)
@@ -406,13 +363,14 @@ def cookies_status() -> str:
         except Exception as e:
             res = (f"inválido ({str(e)[:100]}) — precisa ser Netscape "
                    "(extensão 'Get cookies.txt LOCALLY'), não JSON")
-    elif yt == 0 and ig == 0:
-        res = (f"{total} cookies mas NENHUM do youtube/instagram — exporte com "
-               "youtube.com ou instagram.com aberto e logado")
+    elif yt == 0:
+        res = (f"{total} cookies mas NENHUM do youtube — exporte com "
+               "youtube.com aberto e logado (só YouTube vale aqui)")
     else:
-        res = f"OK ({total} cookies, {yt} do youtube, {ig} do instagram)"
-        if ig == 0:
-            res += " — fotos/posts do insta podem pedir login"
+        res = f"OK ({yt} cookies do youtube)"
+        if total > yt:
+            res += (f" — {total - yt} não-youtube ignorados "
+                    "(saem no próximo upload)")
     _cookies_cache.clear()
     _cookies_cache[key] = res
     return res
@@ -469,6 +427,24 @@ def impersonate_opt() -> dict:
         return {}
     from yt_dlp.networking.impersonate import ImpersonateTarget
     return {'impersonate': ImpersonateTarget.from_str('chrome')}
+
+
+def is_instagram_url(url) -> bool:
+    try:
+        host = (urlparse(url).hostname or "").lower()
+    except Exception:
+        return False
+    return host == "instagram.com" or host.endswith(".instagram.com")
+
+
+def pode_usar_cookies(url) -> bool:
+    """Há cookiefile E ele pode ser usado neste host? Instagram NUNCA
+    (o bot só usa cookies no YouTube; IG é sempre anônimo p/ proteger contas)."""
+    if not os.path.exists(find_cookies()):
+        return False
+    if is_instagram_url(url):
+        return False
+    return True
 
 
 def base_ydl_opts(extra=None) -> dict:
@@ -829,7 +805,8 @@ async def _get_page(url, cookies=None, referer=None, timeout=12):
 async def _insta_post_images(url, limit=10):
     m = re.search(r'instagram\.com/(?:p|reel|reels|tv)/([A-Za-z0-9_-]+)', url or '')
     code = m.group(1) if m else None
-    cookies = _site_cookies('instagram.com')
+    # Sem cookies aqui: o bot não usa sessão no Instagram (o embed é público).
+    cookies = {}
     urls = []
     if code:
         # embed público: funciona sem login e traz as fotos do carrossel
@@ -1188,30 +1165,29 @@ async def _process_download(update, context, url, status_msg, mode, resolution,
             low = (last_err or "").lower()
             if "instagram" in low and ("video info extraction failed" in low
                                        or "http error 400" in low):
-                # API logada do Instagram recusou (HTTP 400): quase sempre
-                # (1) curl-cffi ausente/desatualizado na VM (yt-dlp precisa
-                # dele p/ o impersonate), (2) cookies.txt ausente/expirado,
-                # ou (3) IP de datacenter bloqueado/limitado pelo Instagram.
+                # API do Instagram recusou (HTTP 400). O bot roda SEM cookies
+                # no Instagram (só YouTube usa cookies): post público baixa
+                # anônimo; privado/restrito ou IP limitado não baixam.
                 msg += ("\n\n📸 Instagram recusou a extração (HTTP 400). "
-                        "Causas mais comuns, nesta ordem:")
+                        "O bot não usa login no Instagram — se o post é público, "
+                        "tente de novo em alguns minutos (limite da rede); "
+                        "se é privado/restrito, não há como baixar.")
                 if not _has_impersonate():
                     msg += ("\n\n⚠️ `curl-cffi` NÃO está instalado neste bot — "
-                            "causa mais provável. Na VM: `pip install -U -r requirements.txt` "
+                            "causa provável. Na VM: `pip install -U -r requirements.txt` "
                             "e reinicie o bot.")
-                msg += ("\n\n1. Exporte o `cookies.txt` LOGADO em instagram.com "
-                        "(extensão 'Get cookies.txt LOCALLY') e me mande no privado — "
-                        "o bot mescla com os do YouTube e vale na hora."
-                        "\n2. Se já tem cookies, eles podem ter expirado ou o Instagram "
-                        "pode ter invalidado a sessão (uso via datacenter): exporte de novo."
-                        "\n3. Post privado/restrito só baixa com cookies de uma conta "
-                        "que segue o autor.")
             elif ("empty media response" in low or ("instagram" in low and (
                     "login" in low or "rate-limit" in low
                     or "redirected" in low or "empty" in low))):
-                msg += ("\n\n📸 Instagram negou o acesso anônimo a esse post (privado/restrito "
-                        "ou limite sem login).\nComo resolver: exporte o `cookies.txt` LOGADO em "
-                        "instagram.com (extensão 'Get cookies.txt LOCALLY') e me mande no privado — "
-                        "o bot mescla com os do YouTube e vale na hora.")
+                if is_instagram_url(url):
+                    msg += ("\n\n📸 Esse post exige login (privado/restrito ou limite "
+                            "do Instagram) e o bot não usa login no Instagram. "
+                            "Só post público baixa.")
+                else:
+                    msg += ("\n\n📸 Instagram negou o acesso anônimo a esse post (privado/restrito "
+                            "ou limite sem login).\nComo resolver: exporte o `cookies.txt` LOGADO em "
+                            "instagram.com (extensão 'Get cookies.txt LOCALLY') e me mande no privado — "
+                            "o bot mescla com os do YouTube e vale na hora.")
             # \bbot\b (não substring): evita falso positivo em palavras como "both".
             elif "sign in" in low or re.search(r"\bbot\b", low) or "login" in low or "cookies" in low:
                 msg += "\n\n🍪 YouTube pediu login. Crie/atualize o arquivo `cookies.txt` (exporte do navegador logado) e tente de novo."
@@ -1237,23 +1213,29 @@ async def _process_download(update, context, url, status_msg, mode, resolution,
         last_err = ""
         info = None
         t_extract = 0.0
+        usar_cookies = False  # config vencedora da FASE 1, herdada pela FASE 2
         spec = 'bestaudio[ext=m4a]/bestaudio/best'
+        # Sessão logada costuma ser recusada enquanto o path anônimo passa:
+        # tenta SEM cookies primeiro, COM depois. Instagram nunca usa cookies
+        # (pode_usar_cookies trava p/ proteger contas).
+        pode_cookies = pode_usar_cookies(url)
+        _cookie_path = find_cookies()
         if mode == 'audio':
             print(f"📦 áudio direto (fase única) | url={url}")
         else:
-            # FASE 1 — extrai metadados SEM baixar (1x).
+            # FASE 1 — extrai metadados SEM baixar.
             for attempt in (1, 2):
                 opts1 = base_ydl_opts()
-                if (attempt == 2 and 'cookiefile' in opts1
-                        and 'video info extraction failed' in (last_err or '').lower()):
-                    # A API logada recusou (ex. Instagram HTTP 400 com sessão
-                    # inválida/bloqueada): 2ª chance pelo path anônimo em vez
-                    # de repetir a mesma chamada que já falhou.
+                if attempt == 1:
                     opts1.pop('cookiefile', None)
-                    print("🔁 2ª tentativa sem cookies (path anônimo)")
+                    if pode_cookies:
+                        print("🔎 extração anônima primeiro (tent. 1 sem cookies)")
+                elif pode_cookies:
+                    print("🔁 2ª tentativa com cookies")
                 try:
                     info = await _extract_info_async(url, opts1, download=False)
                     if info:
+                        usar_cookies = 'cookiefile' in opts1
                         break
                 except Exception as e:
                     last_err = str(e)[:500]
@@ -1320,6 +1302,12 @@ async def _process_download(update, context, url, status_msg, mode, resolution,
             'merge_output_format': 'mp4',
             'format': spec,
         })
+        if not usar_cookies:
+            # Vencedora da FASE 1 foi anônima (ou modo áudio, que pula a
+            # FASE 1): começa sem cookies; a FASE 2 tenta com se falhar.
+            ydl_opts.pop('cookiefile', None)
+            if pode_cookies:
+                print("🔁 download anônimo primeiro (cookies na reserva)")
         if mode == 'audio':
             # teto (limite − 5MB) que aborta áudio longo antes de desperdiçar banda (sem fase 1)
             ydl_opts['max_filesize'] = (MAX_UPLOAD_MB - 5) * 1024 * 1024
@@ -1340,6 +1328,17 @@ async def _process_download(update, context, url, status_msg, mode, resolution,
                     break
             except Exception as e:
                 last_err = str(e)[:500]
+                if attempt == 1:
+                    if 'cookiefile' in ydl_opts:
+                        # Falhou COM cookies → tenta anônimo.
+                        ydl_opts.pop('cookiefile', None)
+                        print("🔁 download 2ª tentativa sem cookies (path anônimo)")
+                        continue
+                    elif pode_cookies:
+                        # Falhou anônimo → tenta com cookies (privado/login-wall).
+                        ydl_opts['cookiefile'] = _cookie_path
+                        print("🔁 download 2ª tentativa com cookies")
+                        continue
                 if 'requested format is not available' in last_err.lower() and attempt == 1:
                     ydl_opts['format'] = _generic_fallback(mode, cap_h, can_merge)
                     print(f"Format_id expirou, 2ª chance genérica: {ydl_opts['format']}")

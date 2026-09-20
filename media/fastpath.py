@@ -191,13 +191,32 @@ async def get_direct_url(url, cookiefile=None):
         if play:
             return play
     loop = asyncio.get_running_loop()
+    # Anônimo primeiro (sessão logada vive recusada); com cookies depois.
+    # Instagram nunca usa cookies (só YouTube).
     try:
-        return await asyncio.wait_for(
-            loop.run_in_executor(None, _extract_direct_sync, url, cookiefile),
+        direct = await asyncio.wait_for(
+            loop.run_in_executor(None, _extract_direct_sync, url, None),
             timeout=25,
         )
+        if direct:
+            return direct
     except Exception:
-        return None
+        pass
+    if cookiefile:
+        try:
+            from media.downloader import is_instagram_url
+            if is_instagram_url(url):
+                return None
+        except Exception:
+            pass
+        try:
+            return await asyncio.wait_for(
+                loop.run_in_executor(None, _extract_direct_sync, url, cookiefile),
+                timeout=25,
+            )
+        except Exception:
+            return None
+    return None
 
 
 def _looks_like_image(u):

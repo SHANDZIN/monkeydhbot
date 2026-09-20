@@ -25,7 +25,7 @@ from games.memoria import callback_memoria
 from games.minas import callback_minas
 from lobby import cmd_jogar, callback_lobby
 from media.youtube import cmd_yt, youtube_button_handler, YOUTUBE_API_KEY, api_selftest
-from media.downloader import download_worker, user_flood_map, cookies_status, find_cookies, N_DL_WORKERS, MAX_WORKERS, cookies_doc_handler, cmd_limparcookies, _has_impersonate
+from media.downloader import download_worker, user_flood_map, cookies_status, find_cookies, N_DL_WORKERS, MAX_WORKERS, cookies_doc_handler, _has_impersonate
 from media.autodl import auto_dl
 from rotina import contar_msg, rotina_loop, cmd_backup, limpeza_diaria, cmd_restart, cmd_atualizar, cmd_restaurar
 from utils import cmd_dolar, cmd_clima, cmd_speed, cmd_specs
@@ -113,11 +113,12 @@ def main():
     print(f"🍪 cookies: {cookies_status()} [{find_cookies()}]")
     try:
         if _has_impersonate():
-            print("🕵️ impersonate: OK (curl-cffi) — extração do Instagram com login ativa")
+            print("🕵️ impersonate: OK (curl-cffi)")
         else:
-            print("⚠️ impersonate: INATIVO (curl-cffi ausente/incompatível) — Instagram vai falhar com HTTP 400. Rode: pip install -U -r requirements.txt")
+            print("⚠️ impersonate: INATIVO (curl-cffi ausente/incompatível) — extrações degradadas. Rode: pip install -U -r requirements.txt")
     except Exception as e:
         print(f"⚠️ impersonate: verificação falhou ({e})")
+    print("🛡️ Instagram: sempre anônimo (cookies valem só p/ YouTube)")
     print(f"⚙️ workers: {N_DL_WORKERS} downloads simultâneos, {MAX_WORKERS} threads")
     print(f"📱 perfil: Oracle Ampere ARM ({N_DL_WORKERS} downloads, {MAX_WORKERS} threads, tmpfs na RAM)")
     if YOUTUBE_API_KEY:
@@ -165,7 +166,6 @@ def main():
     app.add_handler(CommandHandler("restaurar", cmd_restaurar))
     app.add_handler(CommandHandler("reiniciar", cmd_restart))
     app.add_handler(CommandHandler("atualizar", cmd_atualizar))
-    app.add_handler(CommandHandler("limparcookies", cmd_limparcookies))
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CallbackQueryHandler(help_callback, pattern=r"^help_"))
