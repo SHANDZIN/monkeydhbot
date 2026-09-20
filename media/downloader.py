@@ -1186,7 +1186,26 @@ async def _process_download(update, context, url, status_msg, mode, resolution,
         async def _fail(last_err):
             msg = "❌ Falha no download."
             low = (last_err or "").lower()
-            if ("empty media response" in low or ("instagram" in low and (
+            if "instagram" in low and ("video info extraction failed" in low
+                                       or "http error 400" in low):
+                # API logada do Instagram recusou (HTTP 400): quase sempre
+                # (1) curl-cffi ausente/desatualizado na VM (yt-dlp precisa
+                # dele p/ o impersonate), (2) cookies.txt ausente/expirado,
+                # ou (3) IP de datacenter bloqueado/limitado pelo Instagram.
+                msg += ("\n\n📸 Instagram recusou a extração (HTTP 400). "
+                        "Causas mais comuns, nesta ordem:")
+                if not _has_impersonate():
+                    msg += ("\n\n⚠️ `curl-cffi` NÃO está instalado neste bot — "
+                            "causa mais provável. Na VM: `pip install -U -r requirements.txt` "
+                            "e reinicie o bot.")
+                msg += ("\n\n1. Exporte o `cookies.txt` LOGADO em instagram.com "
+                        "(extensão 'Get cookies.txt LOCALLY') e me mande no privado — "
+                        "o bot mescla com os do YouTube e vale na hora."
+                        "\n2. Se já tem cookies, eles podem ter expirado ou o Instagram "
+                        "pode ter invalidado a sessão (uso via datacenter): exporte de novo."
+                        "\n3. Post privado/restrito só baixa com cookies de uma conta "
+                        "que segue o autor.")
+            elif ("empty media response" in low or ("instagram" in low and (
                     "login" in low or "rate-limit" in low
                     or "redirected" in low or "empty" in low))):
                 msg += ("\n\n📸 Instagram negou o acesso anônimo a esse post (privado/restrito "
@@ -1224,8 +1243,16 @@ async def _process_download(update, context, url, status_msg, mode, resolution,
         else:
             # FASE 1 — extrai metadados SEM baixar (1x).
             for attempt in (1, 2):
+                opts1 = base_ydl_opts()
+                if (attempt == 2 and 'cookiefile' in opts1
+                        and 'video info extraction failed' in (last_err or '').lower()):
+                    # A API logada recusou (ex. Instagram HTTP 400 com sessão
+                    # inválida/bloqueada): 2ª chance pelo path anônimo em vez
+                    # de repetir a mesma chamada que já falhou.
+                    opts1.pop('cookiefile', None)
+                    print("🔁 2ª tentativa sem cookies (path anônimo)")
                 try:
-                    info = await _extract_info_async(url, base_ydl_opts(), download=False)
+                    info = await _extract_info_async(url, opts1, download=False)
                     if info:
                         break
                 except Exception as e:
