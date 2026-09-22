@@ -60,6 +60,8 @@ class JogoDaForca:
         self.finished_at = None
         self.modo = modo
         self.pontos = {}
+        self.vencedor_id = 0
+        self.vencedor_nome = ''
 
     def _normalizar(self, texto):
         return unicodedata.normalize('NFD', texto).encode('ascii', 'ignore').decode('utf-8')
@@ -140,6 +142,9 @@ class JogoDaForca:
                 e[0] = nome
                 e[1] += 1
             if self._checar_vitoria():
+                if self.modo == 'versus' and uid:
+                    self.vencedor_id = uid
+                    self.vencedor_nome = nome
                 return self._encerrar_vitoria()
             return f"👍 Boa! A letra {letra} existe."
         else:
@@ -154,15 +159,20 @@ class JogoDaForca:
     def _encerrar_vitoria(self):
         self.jogo_encerrado = True
         self.finished_at = time.time()
-        if self.modo == 'versus' and self.pontos:
-            wid = max(self.pontos.items(), key=lambda kv: kv[1][1])[0]
-            wnome = self.pontos[wid][0]
-            _reg_f(wid, wnome, 'v')
-            return (f"🎉 **Fim!** Palavra: {self.palavra_secreta}\n"
-                    f"🏆 **{wnome}** venceu a rodada!")
+        if self.modo == 'versus':
+            if self.vencedor_id:
+                _reg_f(self.vencedor_id, self.vencedor_nome, 'v')
+                return (f"🎉 **Fim!** Palavra: {self.palavra_secreta}\n"
+                        f"🏆 **{self.vencedor_nome}** fechou a palavra e venceu a rodada!")
+            if self.pontos:
+                wid = max(self.pontos.items(), key=lambda kv: kv[1][1])[0]
+                wnome = self.pontos[wid][0]
+                _reg_f(wid, wnome, 'v')
+                return (f"🎉 **Fim!** Palavra: {self.palavra_secreta}\n"
+                        f"🏆 **{wnome}** venceu a rodada!")
         return f"🎉 **Parabéns!** Você acertou: {self.palavra_secreta}"
 
-    def usar_dica(self):
+    def usar_dica(self, uid=0, nome='Jogador'):
         if self.jogo_encerrado:
             return "O jogo já acabou.", False
         if self.dicas_restantes <= 0:
@@ -181,6 +191,9 @@ class JogoDaForca:
         self.dicas_restantes -= 1
 
         if self._checar_vitoria():
+            if self.modo == 'versus' and uid:
+                self.vencedor_id = uid
+                self.vencedor_nome = nome
             return self._encerrar_vitoria(), False
         return f"💡 Dica: a letra **{revelada}** existe na palavra!", False
 
@@ -491,7 +504,8 @@ async def callback_forca(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 f"Esse jogo é de {jogo.owner_nome}! Use /jogar para o seu.",
                 show_alert=True)
             return
-        resultado_msg, sem_dicas = jogo.usar_dica()
+        resultado_msg, sem_dicas = jogo.usar_dica(
+            user_id, _safe_nome(query.from_user.first_name))
 
         if sem_dicas:
             await query.answer(resultado_msg, show_alert=True)
