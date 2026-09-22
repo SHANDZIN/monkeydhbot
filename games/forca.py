@@ -40,8 +40,9 @@ def aparar_forca():
             break
 
 class JogoDaForca:
-    def __init__(self, caminho_arquivo=None, owner_id=0, owner_nome='Jogador', modo='solo'):
+    def __init__(self, caminho_arquivo=None, owner_id=0, owner_nome='Jogador', modo='solo', tema_nome=None):
         self.arquivo = caminho_arquivo or PALAVRAS
+        self.tema_nome = tema_nome
         with open(self.arquivo, 'r', encoding='utf-8') as f:
             self.palavras = [linha.strip().upper() for linha in f if linha.strip()]
         self.palavra_secreta = random.choice(self.palavras).upper()
@@ -80,7 +81,10 @@ class JogoDaForca:
 
         tentativas_restantes = self.tentativas_maximas - len(self.letras_erradas)
 
-        txt = (
+        txt = ""
+        if self.tema_nome:
+            txt += f"🏷️ **Tema:** {self.tema_nome}\n"
+        txt += (
             f"🔠 **Palavra:** `{palavra_oculta.strip()}`\n"
             f"❌ **Letras erradas:** {', '.join(sorted(self.letras_erradas)) or 'Nenhuma'}\n"
             f"💡 **Tentativas restantes:** {tentativas_restantes} | **Dicas:** {self.dicas_restantes}\n"
@@ -250,9 +254,9 @@ def _teclado_temas_forca():
     return InlineKeyboardMarkup(rows)
 
 
-def _criar_jogo_forca(user_id, nome, mid, modo, arquivo=None, chat_id=None):
+def _criar_jogo_forca(user_id, nome, mid, modo, arquivo=None, chat_id=None, tema_nome=None):
     aparar_forca()
-    jogo = JogoDaForca(arquivo, owner_id=user_id, owner_nome=nome, modo=modo)
+    jogo = JogoDaForca(arquivo, owner_id=user_id, owner_nome=nome, modo=modo, tema_nome=tema_nome)
     jogo.msg_id = mid
     jogo.chat_id = chat_id
     jogos_ativos[user_id] = jogo
@@ -377,7 +381,7 @@ async def callback_forca(update: Update, context: ContextTypes.DEFAULT_TYPE):
             try:
                 jogo = _criar_jogo_forca(
                     user_id, _safe_nome(query.from_user.first_name), mid,
-                    modo, TEMAS[ch][1], chat_id=chat_id)
+                    modo, TEMAS[ch][1], chat_id=chat_id, tema_nome=TEMAS[ch][0])
             except Exception as e:
                 await query.answer(f"❌ Erro ao carregar palavras: {e}", show_alert=True)
                 return
@@ -441,7 +445,8 @@ async def callback_forca(update: Update, context: ContextTypes.DEFAULT_TYPE):
         jogo = JogoDaForca((alvo.arquivo if alvo is not None else None),
                            owner_id=user_id,
                            owner_nome=_safe_nome(query.from_user.first_name),
-                           modo=alvo.modo if alvo is not None else 'solo')
+                           modo=alvo.modo if alvo is not None else 'solo',
+                           tema_nome=getattr(alvo, 'tema_nome', None) if alvo is not None else None)
         jogo.msg_id = mid
         jogo.chat_id = chat_id
         jogos_ativos[user_id] = jogo
