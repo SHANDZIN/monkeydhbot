@@ -21,7 +21,7 @@ from games.forca import callback_forca
 from media.kang import cmd_kang, callback_kang
 from games.velha import callback_velha
 from games.damas import callback_damas
-from games.memoria import callback_memoria
+from games.memoria import callback_memoria, shutdown_memoria
 from games.minas import callback_minas
 from lobby import cmd_jogar, callback_lobby
 from media.youtube import cmd_yt, youtube_button_handler, YOUTUBE_API_KEY, api_selftest
@@ -84,6 +84,7 @@ async def on_startup(app):
         await api_selftest()
 
 async def on_shutdown(app):
+    await shutdown_memoria()
 
     tasks = app.bot_data.pop("_background_tasks", [])
     for task in tasks:
