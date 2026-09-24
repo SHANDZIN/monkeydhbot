@@ -126,6 +126,19 @@ _DESTINOS_DB = {
 }
 
 
+_DB_SCHEMAS = {
+    "clima.db": {"cfg": {"chat_id", "cidade"}},
+    "rotina.db": {"msgs": {"chat_id", "user_id", "nome", "dia", "qtd"},
+                  "chats": {"chat_id", "tipo", "titulo"}},
+    "kang.db": {"packs": {"user_id", "pack_type", "pack_name", "sticker_count"}},
+    "media_cache.db": {"cache": {"url", "file_id", "kind", "ts"}},
+    "minas.db": {"placar": {"user_id", "nome", "segundos"}},
+    "memoria.db": {"placar": {"user_id", "nome", "jogadas", "segundos"}},
+    **{name: {"placar": {"user_id", "nome", "v", "d", "e"}}
+       for name in ("velha.db", "damas.db", "forca.db")},
+}
+
+
 def _copiar_db(origem, destino, validar=False):
     """Copia um snapshot consistente, incluindo transações já gravadas no WAL."""
     from pathlib import Path
@@ -139,6 +152,13 @@ def _copiar_db(origem, destino, validar=False):
             if not source.execute(
                     "SELECT 1 FROM sqlite_master WHERE type='table' LIMIT 1").fetchone():
                 raise ValueError("o banco não contém tabelas")
+            schema = _DB_SCHEMAS.get(os.path.basename(destino))
+            if schema is None:
+                raise ValueError("destino de restauração desconhecido")
+            for table, required in schema.items():
+                columns = {row[1] for row in source.execute(f'PRAGMA table_info("{table}")')}
+                if not required <= columns:
+                    raise ValueError(f"backup incompatível: tabela {table}")
         target = sqlite3.connect(destino, timeout=15)
         try:
             source.backup(target)
@@ -204,7 +224,11 @@ async def limpeza_diaria():
                 agora = time.time()
                 n = 0
                 for nome in os.listdir(tmpd):
+                    if not nome.startswith(("bot-download-", "bot-kang-", "bot-backup-", "bot-restore-")):
+                        continue
                     fp = os.path.join(tmpd, nome)
+                    if os.path.islink(fp) or not os.path.isdir(fp):
+                        continue
                     try:
                         if agora - os.path.getmtime(fp) > 86400:
                             if os.path.isdir(fp):
@@ -329,6 +353,7 @@ async def cmd_atualizar(update: Update, context: ContextTypes.DEFAULT_TYPE):
             out, _ = await asyncio.wait_for(proc.communicate(), timeout=120)
         except asyncio.TimeoutError:
             proc.kill()
+            await proc.communicate()
             await status.edit_text("❌ `git pull` travou (120s).")
             return
         log = out.decode("utf-8", "replace").strip()[-1200:] or "(sem saída)"
@@ -346,11 +371,10 @@ async def cmd_atualizar(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await status.edit_text(f"❌ git pull falhou:\n{log}",
                                    disable_web_page_preview=True)
             return
-        if "already up to date" in log.lower():
-            await status.edit_text("✅ Já está na última versão.",
-                                   disable_web_page_preview=True)
-            return
-        resumo = _resumir_pull(log)
+        # Um pull anterior pode ter funcionado e o pip falhado. Tentar novamente
+        # precisa concluir instalação e restart mesmo sem commits novos.
+        resumo = ("código já atualizado" if "already up to date" in log.lower()
+                  else _resumir_pull(log))
 
         await status.edit_text(f"✅ Atualizado: {resumo}\n\n📦 Instalando dependências...",
                                disable_web_page_preview=True)
@@ -366,6 +390,7 @@ async def cmd_atualizar(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 out2, _ = await asyncio.wait_for(proc2.communicate(), timeout=300)
             except asyncio.TimeoutError:
                 proc2.kill()
+                await proc2.communicate()
                 await status.edit_text("❌ `pip install` travou (300s). Não reiniciei — versão antiga segue rodando.")
                 return
             if proc2.returncode != 0:

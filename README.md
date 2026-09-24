@@ -79,8 +79,29 @@ sudo systemctl restart bot
   `sudo growpart /dev/sda 1 && sudo resize2fs /dev/sda1` (ajuste o device
   via `lsblk` se for diferente).
 - YouTube pedindo login / qualidade baixa: mande um `cookies.txt`
-  Netscape no PV do bot (ele ativa na hora, mesclando com o atual) — `🍪` no log do boot mostra o status.
-- Instagram falhando ("empty media response") ou foto não baixa: o `cookies.txt`
-  precisa ter cookies com instagram.com logado (exporte com instagram.com aberto,
-  mesma extensão). Posts de foto (insta/X) são enviados como foto/álbum.
+  Netscape no PV do bot (ele substitui os cookies do YouTube e ativa na hora) — `🍪` no log do boot mostra o status.
+- Instagram falhando ("empty media response"): o acesso é sempre anônimo e
+  só posts públicos são suportados. Cookies enviados ao bot são usados apenas
+  no YouTube. Posts de foto (Insta/X) são enviados como foto/álbum.
 - Não use Docker aqui: a imagem come ~1GB à toa; systemd + venv é mais leve.
+
+
+## Testes locais
+
+Com as dependências instaladas, execute dentro da pasta do projeto:
+
+```bash
+.venv/bin/python -m unittest discover -s tests -v
+```
+
+Os testes usam respostas simuladas para Telegram e sites, bancos temporários e
+partidas geradas localmente. Não iniciam o bot nem enviam mensagens reais.
+Downloads e autenticação nos serviços externos ainda precisam de validação
+no ambiente de uso.
+
+As correções de captura, coroação e contagem de lances nas damas seguem as
+[regras da Confederação Brasileira de Damas](https://midiasstoragesec.blob.core.windows.net/001/2019/04/cbjd-regras-damas-010113.pdf).
+
+Mídias que permanecerem em outros formatos após a conversão são enviadas como
+arquivo, preservando a extensão original, conforme os formatos aceitos pela
+[API do Telegram](https://core.telegram.org/bots/api#sendvideo).

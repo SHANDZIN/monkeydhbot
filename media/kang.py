@@ -6,7 +6,7 @@ import asyncio
 import sqlite3
 import tempfile
 import subprocess
-from PIL import Image
+from PIL import Image, ImageOps
 
 from telegram import (
     Update,
@@ -91,7 +91,8 @@ def save_pack(user_id: int, pack_type: str, pack_name: str, count: int):
 
 
 def resize_static(raw: bytes) -> bytes:
-    img = Image.open(io.BytesIO(raw)).convert("RGBA")
+    with Image.open(io.BytesIO(raw)) as source:
+        img = ImageOps.exif_transpose(source).convert("RGBA")
     w, h = img.size
     scale = min(512 / w, 512 / h)
     img = img.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.LANCZOS)
@@ -139,9 +140,10 @@ def video_to_webm(inp: str, out: str):
     raise ValueError(f"vídeo não coube em 256KB (menor perfil: {last} bytes)")
 
 
+_EMOJI_BASE = r"[\U0001F000-\U0001FAFF\u2600-\u27BF]\ufe0f?[\U0001F3FB-\U0001F3FF]?"
 _EMOJI_RE = re.compile(
-    "[\U0001F000-\U0001FAFF\u2600-\u27BF\u200d\ufe00-\ufe0f"
-    "\U0001F1E6-\U0001F1FF\U0001F1E6-\U0001F1E6]"
+    r"[\U0001F1E6-\U0001F1FF]{2}|[#*0-9]\ufe0f?\u20e3|"
+    + _EMOJI_BASE + r"(?:\u200d" + _EMOJI_BASE + r")*"
 )
 
 
@@ -292,9 +294,8 @@ def _remember_pending(chat_id, msg_id, payload):
     now = time.time()
     payload["ts"] = now
     pending_kang[(chat_id, msg_id)] = payload
-    if len(pending_kang) > 200:
-        for k in [k for k, v in pending_kang.items() if now - v.get("ts", now) > 600]:
-            pending_kang.pop(k, None)
+    for k in [k for k, v in pending_kang.items() if now - v.get("ts", now) > 600]:
+        pending_kang.pop(k, None)
     while len(pending_kang) > 200:
         pending_kang.pop(next(iter(pending_kang)), None)
 
@@ -608,7 +609,7 @@ async def cmd_kang(update: Update, context: ContextTypes.DEFAULT_TYPE):
             media = reply.animation or reply.video
             tg = await bot.get_file(media.file_id)
 
-            with tempfile.TemporaryDirectory(dir=_KANG_TMP) as td:
+            with tempfile.TemporaryDirectory(prefix="bot-kang-", dir=_KANG_TMP) as td:
                 inp = os.path.join(td, "in")
                 out = os.path.join(td, "out.webm")
                 await tg.download_to_drive(inp)
@@ -638,7 +639,7 @@ async def cmd_kang(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 emoji = "📄"
             elif mime.startswith("video/"):
                 pack_type = "video"
-                with tempfile.TemporaryDirectory(dir=_KANG_TMP) as td:
+                with tempfile.TemporaryDirectory(prefix="bot-kang-", dir=_KANG_TMP) as td:
                     inp = os.path.join(td, "in")
                     out = os.path.join(td, "out.webm")
                     await tg.download_to_drive(inp)
@@ -785,7 +786,8 @@ async def callback_kang(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     act = query.data[3:]
     pend = pending_kang.get(key)
-    if not pend:
+    if not pend or time.time() - pend.get("ts", 0) > 600:
+        pending_kang.pop(key, None)
         try:
             await query.answer("Menu expirado — mande /kang de novo.")
         except Exception:

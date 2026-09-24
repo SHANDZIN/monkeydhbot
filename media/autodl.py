@@ -48,40 +48,44 @@ async def auto_dl(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
 
-    fast_inflight.add(alvo)
-    try:
-        if await try_fast_send(msg, alvo):
-            return
-    except Exception:
-        pass
-    finally:
-        fast_inflight.discard(alvo)
-
-
     agora = time.time()
     if agora - cooldown.get(uid, 0) < 10:
         await msg.reply_text("⏳ Aguarde alguns segundos antes de enviar outro link.")
         return
+    for old_uid in [u for u, ts in cooldown.items() if agora - ts >= 10]:
+        cooldown.pop(old_uid, None)
     cooldown[uid] = agora
-    if len(cooldown) > 500:
-        cooldown.clear()
 
-    status = await msg.reply_text("⬇️ Baixando mídia...")
-    if (alvo, 'video') in active_downloads:
-        await status.edit_text("Já estou baixando esse.")
-        return
-    active_downloads.add((alvo, 'video'))
-    tup = (update, context, alvo, status, 'video', '720', 'video')
-    await download_queue.put(tup)
-    ctok = uuid.uuid4().hex[:6]
-
-    cancel_tokens[ctok] = {'job': tup, 'owner': uid}
-    if len(cancel_tokens) > 200:
-        cancel_tokens.pop(next(iter(cancel_tokens)), None)
+    fast_inflight.add(alvo)
     try:
-        await status.edit_text(
-            "⬇️ Baixando mídia...",
-            reply_markup=InlineKeyboardMarkup([[
-                InlineKeyboardButton("❌ Cancelar", callback_data=f"ytx:{ctok}")]]))
-    except Exception:
-        pass
+        try:
+            if await try_fast_send(msg, alvo):
+                return
+        except Exception:
+            pass
+
+        status = await msg.reply_text("⬇️ Baixando mídia...")
+        if (alvo, 'video') in active_downloads:
+            await status.edit_text("Já estou baixando esse.")
+            return
+        tup = (update, context, alvo, status, 'video', '720', 'video')
+        ctok = uuid.uuid4().hex[:6]
+        active_downloads.add((alvo, 'video'))
+        cancel_tokens[ctok] = {'job': tup, 'owner': uid}
+        try:
+            download_queue.put_nowait(tup)
+        except Exception:
+            active_downloads.discard((alvo, 'video'))
+            cancel_tokens.pop(ctok, None)
+            raise
+        if len(cancel_tokens) > 200:
+            cancel_tokens.pop(next(iter(cancel_tokens)), None)
+        try:
+            await status.edit_text(
+                "⬇️ Baixando mídia...",
+                reply_markup=InlineKeyboardMarkup([[
+                    InlineKeyboardButton("❌ Cancelar", callback_data=f"ytx:{ctok}")]]))
+        except Exception:
+            pass
+    finally:
+        fast_inflight.discard(alvo)

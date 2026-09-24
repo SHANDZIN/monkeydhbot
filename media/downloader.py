@@ -1,6 +1,8 @@
 import os
 import re
 import html
+import math
+from datetime import timedelta
 import time
 import shutil
 import asyncio
@@ -60,6 +62,11 @@ _flood_wait_until = 0.0
 def parse_flood_wait(err) -> int:
     """Extrai 'retry after N' de erro 429. Retorna 0 se não for flood."""
     try:
+        retry_after = getattr(err, "retry_after", None)
+        if isinstance(retry_after, timedelta):
+            retry_after = retry_after.total_seconds()
+        if retry_after is not None:
+            return max(1, math.ceil(float(retry_after)))
         msg = str(err).lower()
     except Exception:
         return 0
@@ -225,7 +232,9 @@ async def cookies_doc_handler(update, context):
         agora = int(time.time())
         try:
             yt = [c for c in all_c
-                  if _cookie_vivo(c, agora) and 'youtube' in (c.domain or '').lower()]
+                  if _cookie_vivo(c, agora) and
+                  ((c.domain or '').lstrip('.').lower() == 'youtube.com'
+                   or (c.domain or '').lower().endswith('.youtube.com'))]
             descartados = len(all_c) - len(yt)
             if not yt:
                 await status.edit_text(
@@ -238,20 +247,24 @@ async def cookies_doc_handler(update, context):
                 nomes = os.listdir(d)
             except Exception:
                 nomes = []
-            for f in [prefix] + [x for x in nomes if x.startswith(prefix + ".bak.")]:
-                p = os.path.join(d, f)
-                try:
-                    if os.path.isfile(p):
-                        os.unlink(p)
-                except Exception:
-                    pass
-            jar = http.cookiejar.MozillaCookieJar(dest)
-            for c in yt:
-                try:
+            # Só troca o arquivo ativo depois de gravar o novo por completo.
+            fd, staging = tempfile.mkstemp(prefix=prefix + ".", suffix=".tmp", dir=d)
+            os.close(fd)
+            try:
+                jar = http.cookiejar.MozillaCookieJar(staging)
+                for c in yt:
                     jar.set_cookie(c)
-                except Exception:
-                    pass
-            jar.save(dest, ignore_discard=True, ignore_expires=True)
+                jar.save(staging, ignore_discard=True, ignore_expires=True)
+                os.replace(staging, dest)
+            finally:
+                if os.path.exists(staging):
+                    os.unlink(staging)
+            for name in nomes:
+                if name.startswith(prefix + ".bak."):
+                    try:
+                        os.unlink(os.path.join(d, name))
+                    except OSError:
+                        pass
         except Exception as e:
             await status.edit_text(f"❌ Não consegui salvar os cookies (`{str(e)[:120]}`).")
             return
@@ -431,14 +444,20 @@ def is_instagram_url(url) -> bool:
     return host == "instagram.com" or host.endswith(".instagram.com")
 
 
+def is_youtube_url(url) -> bool:
+    try:
+        host = (urlparse(url).hostname or "").lower()
+    except ValueError:
+        return False
+    return host in ("youtube.com", "youtu.be") or host.endswith(".youtube.com")
+
+
 def pode_usar_cookies(url) -> bool:
     """Há cookiefile E ele pode ser usado neste host? Instagram NUNCA
     (o bot só usa cookies no YouTube; IG é sempre anônimo p/ proteger contas)."""
     if not os.path.exists(find_cookies()):
         return False
-    if is_instagram_url(url):
-        return False
-    return True
+    return is_youtube_url(url)
 
 
 def base_ydl_opts(extra=None) -> dict:
@@ -551,7 +570,8 @@ async def edit_status(msg, text, parse_mode='Markdown'):
 async def _marca_tempo(m, t0, t_dl):
     try:
         up = time.time() - t0 - t_dl
-        await m.edit_caption((m.caption or "") + f" • ⬆️ {up:.0f}s", parse_mode='Markdown')
+        await m.edit_caption((m.caption or "") + f" • ⬆️ {up:.0f}s",
+                             caption_entities=m.caption_entities)
     except Exception:
         pass
 
@@ -571,7 +591,7 @@ async def _run_ffmpeg(cmd, timeout):
         *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
     try:
         stdout, stderr = await asyncio.wait_for(process.communicate(), timeout)
-    except (asyncio.CancelledError, TimeoutError):
+    except (asyncio.CancelledError, asyncio.TimeoutError):
         try:
             process.kill()
         except ProcessLookupError:
@@ -873,7 +893,7 @@ async def _send_post_photos(context, chat_id, status_msg, title, url, urls, stop
     if not urls:
         await edit_status(status_msg,
             "❌ Esse post parece ser só foto(s) e não consegui extrair as imagens.\n"
-            "Se for privado/restrito, mande um `cookies.txt` logado no instagram.com no meu privado.")
+            "Posts privados/restritos não são suportados; o Instagram é acessado sem login.")
         stop_action()
         return
 
@@ -1001,50 +1021,40 @@ def _pick_format(info, cap_h, can_merge):
         return bool((f.get('url') or '').startswith('http'))
 
 
-    prog = [f for f in fmts if _ok(f, True)]
-    if prog:
-        f = max(prog, key=lambda x: (x.get('ext') == 'mp4', x.get('height') or 0,
-                                     x.get('tbr') or 0))
-        return (f.get('format_id'),
-                f"{f.get('format_id')} ({f.get('resolution') or '?'})",
-                _fmt_mb(f))
+    def quality(f):
+        return (f.get('height') or 0, f.get('ext') == 'mp4', f.get('tbr') or 0)
 
-    if not can_merge:
-        spec = ('best[ext=mp4][acodec!=none]/best[acodec!=none]/best'
-                + (f'[height<={cap_h}]' if cap_h > 0 else ''))
-        return spec, 'progressivo (fallback)', 0.0
-
-
-    vids = [f for f in fmts if _ok(f, False)
+    prog = [f for f in fmts if _ok(f, True) and f.get('format_id')]
+    best = max(prog, key=quality) if prog else None
+    vids = [f for f in fmts if _ok(f, False) and f.get('format_id')
             and (f.get('acodec') or 'none') == 'none']
     auds = [f for f in fmts
             if (f.get('vcodec') or 'none') == 'none'
             and (f.get('acodec') or 'none') != 'none'
+            and f.get('format_id')
             and (f.get('url') or '').startswith('http')
             and (f.get('ext') or '') != 'mhtml']
-    if vids and auds:
-        v = max(vids, key=lambda x: (x.get('ext') == 'mp4', x.get('height') or 0))
-        a = max(auds, key=lambda x: (x.get('ext') == 'm4a', x.get('abr') or 0))
-        return (f"{v.get('format_id')}+{a.get('format_id')}",
-                f"merge {v.get('format_id')}+{a.get('format_id')}",
-                _fmt_mb(v) + _fmt_mb(a))
-    return 'bv*+ba/b', 'merge (fallback)', 0.0
+    if can_merge and vids and auds:
+        video = max(vids, key=quality)
+        if best is None or (video.get('height') or 0) > (best.get('height') or 0):
+            audio = max(auds, key=lambda f: (f.get('ext') == 'm4a', f.get('abr') or 0))
+            spec = f"{video['format_id']}+{audio['format_id']}"
+            return spec, f"merge {spec}", _fmt_mb(video) + _fmt_mb(audio)
+    if best:
+        return best['format_id'], f"{best['format_id']} ({best.get('resolution') or '?'})", _fmt_mb(best)
+    return _generic_fallback('video', cap_h, can_merge), 'formato alternativo', 0.0
 
 
 def _generic_fallback(mode, cap_h, can_merge):
-    """Spec genérico p/ 2ª chance se o format_id escolhido expirou."""
+    """Todas as alternativas respeitam a resolução solicitada."""
     if mode == 'audio':
         return 'bestaudio[ext=m4a]/bestaudio/best'
-    if cap_h > 0:
-        if can_merge:
-            return (f'bv*[height<={cap_h}][ext=mp4]+ba[ext=m4a]/'
-                    f'bv*[height<={cap_h}]+ba/b[height<={cap_h}]/b')
-        return (f'best[height<={cap_h}][ext=mp4][acodec!=none]/'
-                f'best[height<={cap_h}][acodec!=none]/best')
+    cap = f'[height<={cap_h}]' if cap_h > 0 else ''
+    progressive = f'best{cap}[ext=mp4][acodec!=none]/best{cap}[acodec!=none]'
     if can_merge:
-        return ('best[ext=mp4][acodec!=none]/best[acodec!=none]/best/'
-                'bv*[ext=mp4]+ba[ext=m4a]/bv*+ba/b')
-    return 'best[ext=mp4][acodec!=none]/best[acodec!=none]/best'
+        return (f'bv*{cap}[ext=mp4]+ba[ext=m4a]/'
+                f'bv*{cap}+ba/{progressive}')
+    return progressive
 
 
 def _fits_budget(est_mb, duration, mode):
@@ -1103,6 +1113,7 @@ async def download_worker():
             await process_download(*data)
         except Exception as e:
             print(f"Erro Worker YouTube: {e}")
+            await edit_status(data[3], "❌ Não consegui concluir o download. Tente novamente.")
         finally:
             active_downloads.discard((data[2], data[4]))
             for t, e in list(cancel_tokens.items()):
@@ -1140,7 +1151,7 @@ async def _process_download(update, context, url, status_msg, mode, resolution,
         progress = DownloadProgressBar(loop, status_msg)
 
         can_merge = has_ffmpeg()
-        if mode == 'audio' or ('youtube.com' not in url and 'youtu.be' not in url):
+        if mode == 'audio' or not is_youtube_url(url):
             cap_h = 0
         else:
             try:
@@ -1171,10 +1182,9 @@ async def _process_download(update, context, url, status_msg, mode, resolution,
                             "do Instagram) e o bot não usa login no Instagram. "
                             "Só post público baixa.")
                 else:
-                    msg += ("\n\n📸 Instagram negou o acesso anônimo a esse post (privado/restrito "
-                            "ou limite sem login).\nComo resolver: exporte o `cookies.txt` LOGADO em "
-                            "instagram.com (extensão 'Get cookies.txt LOCALLY') e me mande no privado — "
-                            "o bot mescla com os do YouTube e vale na hora.")
+                    msg += ("\n\n📸 Não foi possível acessar esse post. "
+                            "O bot usa cookies apenas no YouTube.")
+
 
             elif "sign in" in low or re.search(r"\bbot\b", low) or "login" in low or "cookies" in low:
                 msg += "\n\n🍪 YouTube pediu login. Crie/atualize o arquivo `cookies.txt` (exporte do navegador logado) e tente de novo."
@@ -1209,7 +1219,7 @@ async def _process_download(update, context, url, status_msg, mode, resolution,
 
             for attempt in (1, 2):
                 opts1 = base_ydl_opts()
-                if attempt == 1:
+                if attempt == 1 or not pode_cookies:
                     opts1.pop('cookiefile', None)
                     if pode_cookies:
                         print("🔎 extração anônima primeiro (tent. 1 sem cookies)")
@@ -1311,25 +1321,19 @@ async def _process_download(update, context, url, status_msg, mode, resolution,
                     break
             except Exception as e:
                 last_err = str(e)[:500]
-                if attempt == 1:
-                    if 'cookiefile' in ydl_opts:
-
-                        ydl_opts.pop('cookiefile', None)
-                        print("🔁 download 2ª tentativa sem cookies (path anônimo)")
-                        continue
-                    elif pode_cookies:
-
-                        ydl_opts['cookiefile'] = _cookie_path
-                        print("🔁 download 2ª tentativa com cookies")
-                        continue
-                if 'requested format is not available' in last_err.lower() and attempt == 1:
-                    ydl_opts['format'] = _generic_fallback(mode, cap_h, can_merge)
-                    print(f"Format_id expirou, 2ª chance genérica: {ydl_opts['format']}")
-                    continue
                 print(f"Download falhou (tent. {attempt}): {last_err[:150]}")
                 if 'impersonate' in last_err.lower():
                     disable_impersonate()
                     ydl_opts.pop('impersonate', None)
+                    continue
+                if attempt == 1:
+                    if 'requested format is not available' in last_err.lower():
+                        ydl_opts['format'] = _generic_fallback(mode, cap_h, can_merge)
+                        print(f"Format_id expirou, 2ª chance genérica: {ydl_opts['format']}")
+                    if 'cookiefile' in ydl_opts:
+                        ydl_opts.pop('cookiefile', None)
+                    elif pode_cookies:
+                        ydl_opts['cookiefile'] = _cookie_path
                     continue
                 await asyncio.sleep(2)
 
@@ -1445,7 +1449,8 @@ async def _process_download(update, context, url, status_msg, mode, resolution,
             from telegram import InputFile
             from contextlib import ExitStack
 
-            if mode == 'audio':
+            extension = os.path.splitext(final_path)[1].lower()
+            if mode == 'audio' and extension in ('.mp3', '.m4a'):
                 has_thumb = bool(thumb_path and os.path.exists(thumb_path))
 
                 async def _send_audio():
@@ -1473,7 +1478,7 @@ async def _process_download(update, context, url, status_msg, mode, resolution,
 
                 m = await send_with_retry(_send_audio, chat_id, "envio áudio")
                 await _marca_tempo(m, t0, t_dl)
-            else:
+            elif mode == 'video' and extension == '.mp4':
                 print(f"📤 enviando: {os.path.getsize(final_path)/(1024*1024):.2f}MB")
 
                 async def _send_video():
@@ -1492,12 +1497,27 @@ async def _process_download(update, context, url, status_msg, mode, resolution,
                 m = await send_with_retry(_send_video, chat_id, "envio vídeo")
                 await _marca_tempo(m, t0, t_dl)
 
+            else:
+                # WebM/Opus/etc. conservam o formato real, inclusive sem ffmpeg.
+                async def _send_document():
+                    with open(final_path, "rb") as source:
+                        return await context.bot.send_document(
+                            chat_id=chat_id,
+                            document=InputFile(
+                                source, filename=f"{safe_file_name(title)[:80] or 'media'}{extension}",
+                                read_file_handle=False),
+                            caption=base, parse_mode='Markdown',
+                            write_timeout=600, read_timeout=600)
+                m = await send_with_retry(_send_document, chat_id, "envio arquivo")
+                await _marca_tempo(m, t0, t_dl)
+
             try:
                 from media.fastpath import set_cached
                 if mode == 'audio' and getattr(m, 'audio', None):
                     set_cached(url, m.audio.file_id, 'audio')
                 elif getattr(m, 'video', None):
-                    set_cached(url, m.video.file_id, 'video')
+                    set_cached(url, m.video.file_id, 'video',
+                               resolution=resolution if cap_h else None)
             except Exception:
                 pass
 

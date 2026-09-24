@@ -17,7 +17,7 @@ from media.downloader import (
     base_ydl_opts, md_esc, edit_status, user_flood_map,
     download_queue, active_downloads, cancel_tokens,
     FLOOD_THRESHOLD, MAX_BURST, pool_busca, txt,
-    send_with_retry,
+    send_with_retry, is_youtube_url,
 )
 from media.fastpath import get_cached_kind
 
@@ -53,10 +53,11 @@ async def yt_search_ydl(target):
         with yt_dlp.YoutubeDL(opts) as ydl:
             return ydl.extract_info(target, download=False)
 
+    opts = base_ydl_opts({'extract_flat': True})
+    if not (target.startswith('ytsearch') or is_youtube_url(target)):
+        opts.pop('cookiefile', None)
     try:
-        return await loop.run_in_executor(
-            pool_busca, _search, base_ydl_opts({'extract_flat': True})
-        )
+        return await loop.run_in_executor(pool_busca, _search, opts)
     except Exception as e_cookies:
         print(f"Busca com cookies falhou ({str(e_cookies)[:120]}), tentando sem cookies...")
         opts_nocookies = base_ydl_opts({'extract_flat': True})
@@ -371,10 +372,14 @@ async def youtube_button_handler(update: Update, context: ContextTypes.DEFAULT_T
                 await query.answer("Este item já está sendo processado neste formato.", show_alert=True)
                 return
             res = data[3] if len(data) > 3 else "720"
+            if mode == 'video' and res not in ("720", "1080"):
+                await query.answer("❌ Resolução inválida.")
+                return
             chat_id = update.effective_chat.id
 
 
-            fid = get_cached_kind(url, mode)
+            cache_resolution = res if mode == 'video' and is_youtube_url(url) else None
+            fid = get_cached_kind(url, mode, cache_resolution)
             if fid:
                 try:
                     if mode == 'audio':
@@ -386,10 +391,14 @@ async def youtube_button_handler(update: Update, context: ContextTypes.DEFAULT_T
                             lambda: query.message.reply_video(
                                 video=fid, supports_streaming=True),
                             chat_id, "reenvio vídeo")
-                    await query.answer("⚡ Do cache!")
-                    return
                 except Exception:
                     pass
+                else:
+                    try:
+                        await query.answer("⚡ Do cache!")
+                    except Exception:
+                        pass
+                    return
 
 
             active_downloads.add((url, mode))

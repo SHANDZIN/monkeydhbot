@@ -57,7 +57,14 @@ def get_cached(url):
         return None
 
 
-def set_cached(url, file_id, kind="video"):
+def _cache_key(url, kind, resolution=None):
+    if kind == "audio" or (kind == "video" and resolution is not None):
+        return json.dumps([url, kind, str(resolution) if resolution is not None else None])
+    return url
+
+
+def set_cached(url, file_id, kind="video", resolution=None):
+    url = _cache_key(url, kind, resolution)
     try:
         if kind == 'photo_album':
             file_id = json.dumps(file_id)
@@ -78,11 +85,16 @@ def set_cached(url, file_id, kind="video"):
         pass
 
 
-def get_cached_kind(url, kind):
-    """file_id do cache só se o kind bater (audio vs video)."""
-    row = get_cached(url)
+def get_cached_kind(url, kind, resolution=None):
+    """Separa áudio, vídeo e qualidade; aceita áudios antigos sem migração."""
+    key = _cache_key(url, kind, resolution)
+    row = get_cached(key)
     if row and row[1] == kind:
         return row[0]
+    if kind == "audio":
+        legacy = get_cached(url)
+        if legacy and legacy[1] == kind:
+            return legacy[0]
     return None
 
 
@@ -119,7 +131,8 @@ def _extract_direct_sync(url, cookiefile=None):
             "youtube": {"player_client": ["android", "web", "mweb"]}
         },
     }
-    if cookiefile and os.path.exists(cookiefile):
+    from media.downloader import is_youtube_url
+    if cookiefile and is_youtube_url(url) and os.path.exists(cookiefile):
         opts["cookiefile"] = cookiefile
     try:
         from media.downloader import impersonate_opt
@@ -130,6 +143,8 @@ def _extract_direct_sync(url, cookiefile=None):
         info = ydl.extract_info(url, download=False)
     if not info:
         return None
+    if info.get("entries") is not None:
+        return None  # O envio completo de álbuns fica com o downloader.
     fmts = info.get("formats") or []
 
 
@@ -154,30 +169,6 @@ def _extract_direct_sync(url, cookiefile=None):
     if direct.startswith("http") and ".m3u8" not in direct:
         return direct
 
-    entries = info.get("entries")
-    if entries:
-        for e in entries:
-            if not e:
-                continue
-            efmts = e.get("formats") or []
-            if efmts:
-                ebest = None
-                for f in efmts:
-                    u = f.get("url", "")
-                    if not u.startswith("http") or ".m3u8" in u:
-                        continue
-                    if f.get("vcodec") in (None, "none"):
-                        continue
-                    if f.get("acodec") in (None, "none"):
-                        continue
-                    score = (f.get("ext") == "mp4", f.get("height") or 0)
-                    if ebest is None or score > ebest[0]:
-                        ebest = (score, u)
-                if ebest:
-                    return ebest[1]
-                continue
-            if (e.get("url") or "").startswith("http"):
-                return e.get("url")
     return None
 
 
@@ -204,8 +195,8 @@ async def get_direct_url(url, cookiefile=None):
         pass
     if cookiefile:
         try:
-            from media.downloader import is_instagram_url
-            if is_instagram_url(url):
+            from media.downloader import is_youtube_url
+            if not is_youtube_url(url):
                 return None
         except Exception:
             pass

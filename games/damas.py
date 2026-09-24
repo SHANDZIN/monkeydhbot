@@ -16,7 +16,8 @@ DIAG = ((-1, -1), (-1, 1), (1, -1), (1, 1))
 
 TTL_SEGUNDOS = 2 * 3600
 MAX_JOGOS = 200
-SEM_CAPTURA_MAX = 80
+SEM_CAPTURA_MAX = 40  # 20 lances de cada jogador, somente com damas.
+CAPTURADA = 'x'  # Bloqueia a diagonal até terminar toda a captura.
 
 BASE_DAMAS = os.path.dirname(os.path.abspath(__file__))
 DB_DAMAS = os.path.join(BASE_DAMAS, "damas.db")
@@ -115,7 +116,7 @@ def _dono(p):
     return p.lower() if p in ('w', 'b', 'W', 'B') else None
 
 
-def _gen_passos(board, lado, travada=None):
+def _passos_brutos(board, lado, travada=None):
     capts, calmas = [], []
     pecas = [travada] if travada is not None else [
         i for i, p in enumerate(board) if _dono(p) == lado]
@@ -133,7 +134,7 @@ def _gen_passos(board, lado, travada=None):
                             calmas.append((fr, _pos(rr, cc), None))
                     elif q == ' ' and achou != -1:
                         capts.append((fr, _pos(rr, cc), achou))
-                    elif _dono(q) == lado:
+                    elif q == CAPTURADA or _dono(q) == lado:
                         break
                     else:
                         if achou != -1:
@@ -156,20 +157,41 @@ def _gen_passos(board, lado, travada=None):
     return capts if capts else calmas
 
 
+def _tamanho_captura(board, passo, lado):
+    """Conta a cadeia sem promover nem retirar as peças já capturadas."""
+    fr, to, cap = passo
+    saved = board[fr], board[to], board[cap]
+    board[to], board[fr], board[cap] = board[fr], ' ', CAPTURADA
+    try:
+        continuacoes = _passos_brutos(board, lado, to)
+        return 1 + max((_tamanho_captura(board, st, lado) for st in continuacoes), default=0)
+    finally:
+        board[fr], board[to], board[cap] = saved
+
+
+def _gen_passos(board, lado, travada=None):
+    passos = _passos_brutos(board, lado, travada)
+    if len(passos) < 2 or passos[0][2] is None:
+        return passos
+    # Lei da maioria: só oferece caminhos que capturam o máximo possível.
+    sizes = [_tamanho_captura(board, st, lado) for st in passos]
+    maximum = max(sizes)
+    return [st for st, size in zip(passos, sizes) if size == maximum]
+
+
 def _aplica(board, passo, lado):
     fr, to, cap = passo
     p = board[fr]
-    board[fr] = ' '
-    board[to] = p
+    board[fr], board[to] = ' ', p
     if cap is not None:
-        board[cap] = ' '
-    promoveu = False
-    if p == 'w' and to // 8 == 0:
-        board[to] = 'W'
-        promoveu = True
-    elif p == 'b' and to // 8 == 7:
-        board[to] = 'B'
-        promoveu = True
+        board[cap] = CAPTURADA
+        if _passos_brutos(board, lado, to):
+            return False
+
+    # A coroação só acontece no fim do lance.
+    promoveu = (p == 'w' and to // 8 == 0) or (p == 'b' and to // 8 == 7)
+    if promoveu:
+        board[to] = p.upper()
     return promoveu
 
 
@@ -201,10 +223,11 @@ def _avalia(board, eu):
 
 
 def _proximo(board, lado, to, capturou, promoveu):
-    if promoveu:
-        return _outro(lado), None
-    if capturou and _gen_passos(board, lado, travada=to):
+    if capturou and not promoveu and _passos_brutos(board, lado, travada=to):
         return lado, to
+    for i, piece in enumerate(board):
+        if piece == CAPTURADA:
+            board[i] = ' '
     return _outro(lado), None
 
 
@@ -218,28 +241,24 @@ def _busca(board, lado, travada, prof, alfa, beta, eu, nos):
     if lado == eu:
         val = -10**9
         for st in cap_first:
-            snap = (board[st[0]], board[st[1]], board[st[2]] if st[2] is not None else None)
+            snap = board[:]
             prom = _aplica(board, st, lado)
             nt, nl = _proximo(board, lado, st[1], st[2] is not None, prom)
             nos[0] += 1
             val = max(val, _busca(board, nt, nl, prof - 1, alfa, beta, eu, nos))
-            board[st[0]], board[st[1]] = snap[0], snap[1]
-            if st[2] is not None:
-                board[st[2]] = snap[2]
+            board[:] = snap
             alfa = max(alfa, val)
             if alfa >= beta:
                 break
         return val
     val = 10**9
     for st in cap_first:
-        snap = (board[st[0]], board[st[1]], board[st[2]] if st[2] is not None else None)
+        snap = board[:]
         prom = _aplica(board, st, lado)
         nt, nl = _proximo(board, lado, st[1], st[2] is not None, prom)
         nos[0] += 1
         val = min(val, _busca(board, nt, nl, prof - 1, alfa, beta, eu, nos))
-        board[st[0]], board[st[1]] = snap[0], snap[1]
-        if st[2] is not None:
-            board[st[2]] = snap[2]
+        board[:] = snap
         beta = min(beta, val)
         if alfa >= beta:
             break
@@ -257,14 +276,12 @@ def _jogada_bot(g):
     prof = 2 if d == 'normal' else 4
     best, opts, nos = -10**9, [], [0]
     for st in sorted(passos, key=lambda s: s[2] is None):
-        snap = (board[st[0]], board[st[1]], board[st[2]] if st[2] is not None else None)
+        snap = board[:]
         prom = _aplica(board, st, eu)
         nt, nl = _proximo(board, eu, st[1], st[2] is not None, prom)
         nos[0] += 1
         v = _busca(board, nt, nl, prof - 1, -10**9, 10**9, eu, nos)
-        board[st[0]], board[st[1]] = snap[0], snap[1]
-        if st[2] is not None:
-            board[st[2]] = snap[2]
+        board[:] = snap
         if v > best:
             best, opts = v, [st]
         elif v == best:
@@ -358,7 +375,7 @@ def _teclado(g, tok):
                 row.append(InlineKeyboardButton(DESTINO, callback_data=f"dm_{tok}_s{pos}"))
             else:
                 p = g['board'][pos]
-                row.append(InlineKeyboardButton(PECAS.get(p, ESCURA), callback_data=f"dm_{tok}_s{pos}"))
+                row.append(InlineKeyboardButton(('✖️' if p == CAPTURADA else PECAS.get(p, ESCURA)), callback_data=f"dm_{tok}_s{pos}"))
         kb.append(row)
     kb.append([InlineKeyboardButton(
         "🚫 Encerrar" if g.get('bot') else "🏳️ Desistir",
@@ -375,27 +392,18 @@ def _iniciar_solo(g):
 
 def _fazer_passo(g, passo):
     lado = g['turn']
+    pedra = g['board'][passo[0]] in ('w', 'b')
     prom = _aplica(g['board'], passo, lado)
     capturou = passo[2] is not None
     g['sel'] = None
-    if capturou or prom:
+    if capturou or pedra:
         g['sem_cap'] = 0
     else:
         g['sem_cap'] = g.get('sem_cap', 0) + 1
-    if g['sem_cap'] >= SEM_CAPTURA_MAX:
-        g['status'] = 'over'
-        g['resultado'] = (f"🎲 **Damas**\n🤝 **Empate!** 40 lances sem captura.")
-        _reg(g['w_id'], g['w_nome'], 'e')
-        _reg(g['b_id'], g['b_nome'], 'e')
-        return True
-    if prom:
-        g['turn'], g['travada'] = _outro(lado), None
-    elif capturou and _gen_passos(g['board'], lado, travada=passo[1]):
-        g['travada'] = passo[1]
-        g['sel'] = passo[1]
+    g['turn'], g['travada'] = _proximo(g['board'], lado, passo[1], capturou, prom)
+    if g['travada'] is not None:
+        g['sel'] = g['travada']
         return False
-    else:
-        g['turn'], g['travada'] = _outro(lado), None
     if _fim_de_turno(g, lado):
         motivo = 'sem peças' if _conta(g['board'], _outro(lado)) == 0 else 'travou o rival'
         g['status'] = 'over'
@@ -403,6 +411,11 @@ def _fazer_passo(g, passo):
         (wid, wnome), (lid, lnome) = _ids(g, lado)
         _reg(wid, wnome, 'v')
         _reg(lid, lnome, 'd')
+    elif g['sem_cap'] >= SEM_CAPTURA_MAX:
+        g['status'] = 'over'
+        g['resultado'] = "🎲 **Damas**\n🤝 **Empate!** 20 lances de cada jogador só com damas, sem captura."
+        _reg(g['w_id'], g['w_nome'], 'e')
+        _reg(g['b_id'], g['b_nome'], 'e')
     return True
 
 
