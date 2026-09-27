@@ -2,6 +2,9 @@
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
+import logging
+
+logger = logging.getLogger(__name__)
 
 donos_lobby = {}
 
@@ -76,8 +79,8 @@ async def callback_lobby(update: Update, context: ContextTypes.DEFAULT_TYPE):
         else:
             await query.answer()
             return
-    except Exception as e:
-        print(f"Erro lobby ({act}): {e}")
+    except Exception:
+        logger.exception("Falha ao abrir o jogo | jogo=%s", act)
         try:
             await query.answer("❌ Não consegui abrir o jogo.", show_alert=True)
         except Exception:

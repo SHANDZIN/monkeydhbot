@@ -1,7 +1,8 @@
-python-telegram-bot>=21.0
-yt-dlp[default]>=2024.8.0
-curl-cffi>=0.10,<0.17  # faixa suportada pelo yt-dlp (impersonate p/ Instagram)
-httpx
-python-dotenv
-pillow
-beautifulsoup4
+# Dependências diretas validadas juntas; atualize as versões com os testes.
+python-telegram-bot==22.8
+yt-dlp[default]==2026.8.19
+curl-cffi==0.16.3
+httpx==0.28.1
+python-dotenv==1.2.3
+pillow==12.3.0
+beautifulsoup4==4.15.0

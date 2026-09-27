@@ -4,6 +4,7 @@ Uso: !d <nome> — ex. !d s23 ultra (atalho de texto, sem comando /).
 Scrape de https://m.gsmarena.com.
 """
 import html
+import logging
 import re
 import time
 import uuid
@@ -14,6 +15,7 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
 
 BASE = "https://m.gsmarena.com/%s"
+logger = logging.getLogger(__name__)
 SEARCH_URL = "results.php3?sQuickSearch=yes&sName=%s"
 DEVICE_URL = "%s.php"
 PER_PAGE = 9
@@ -200,6 +202,7 @@ async def cmd_gsm(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         results = await search_device(query)
     except Exception as e:
+        logger.exception("Falha na busca de celular")
 
         err = "⏳ GSMArena limitou as buscas (429). Tente novamente em alguns minutos." \
             if "ratelimit" in str(e) else f"❌ Erro ao buscar: {str(e)[:150]}"
@@ -214,6 +217,7 @@ async def cmd_gsm(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await status.edit_text(format_specs(dev), parse_mode='HTML',
                                    disable_web_page_preview=False)
         except Exception as e:
+            logger.exception("Falha ao consultar especificações do celular")
             await status.edit_text(f"❌ Erro ao abrir specs: {str(e)[:150]}")
         return
     _sweep()
@@ -285,6 +289,7 @@ async def gsm_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             dev = await fetch_device(dev_id)
             await query.edit_message_text(format_specs(dev), parse_mode='HTML')
         except Exception as e:
+            logger.exception("Falha ao abrir especificações pelo botão")
             kb, _ = _keyboard(entry["results"], int(owner), sid, idx // PER_PAGE + 1)
             await query.edit_message_text(
                 f"❌ Erro ao abrir specs: {str(e)[:100]}. Tente novamente.",

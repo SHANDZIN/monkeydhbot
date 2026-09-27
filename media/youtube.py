@@ -1,4 +1,5 @@
 import os
+import logging
 import re
 import uuid
 import time
@@ -23,6 +24,7 @@ from media.fastpath import get_cached_kind
 
 load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".env"), override=True)
 YOUTUBE_API_KEY = (os.getenv("YOUTUBE_API_KEY") or "").strip().strip("'\"")
+logger = logging.getLogger(__name__)
 
 _SEARCH_TTL = 1800
 
@@ -209,7 +211,7 @@ async def cmd_yt(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(caption, reply_markup=kb, parse_mode='Markdown')
     except Exception as e:
         err = str(e)[:600]
-        print(f"Erro busca: {err}")
+        logger.exception("Falha na busca de mídia | user=%s", user_id)
         low = err.lower()
 
         async def _responder_erro(texto, com_markdown=False):
@@ -426,8 +428,8 @@ async def youtube_button_handler(update: Update, context: ContextTypes.DEFAULT_T
                 active_downloads.discard((url, mode))
                 raise
 
-    except Exception as e:
-        print(f"Erro Callback: {e}")
+    except Exception:
+        logger.exception("Falha no botão de mídia | ação=%s", action)
     try:
         await query.answer()
     except Exception:

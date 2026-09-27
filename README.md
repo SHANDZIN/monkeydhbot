@@ -1,114 +1,121 @@
-# 🐵 MonkeyDhBot (branch Oracle)
+# MonkeyDhBot
 
-Bot de Telegram: downloads, figurinhas, ficha de celular e jogos.
+Bot de Telegram para downloads, figurinhas, consultas e jogos. Use `/help` no bot para consultar os comandos.
 
-Manda `/help` no bot p/ ver os comandos.
+## Hospedagem
 
-## Rodar na Oracle Cloud (Ampere A1 — ARM 4c/24GB, recomendado)
+O instalador do projeto foi preparado para uma VM Oracle Ampere A1 com Ubuntu 22.04 ou 24.04. É necessário ter Git, acesso ao repositório por SSH e um usuário com permissão de `sudo`.
 
-Pré-requisitos: VM Ampere A1 com Ubuntu 22.04/24.04, acesso SSH com sudo
-e o repo clonável pela VM. Telegram só usa saída HTTPS — não precisa
-abrir porta de entrada além do SSH.
-
-### 1. Instalação
+Execute com o usuário que será responsável pelo bot:
 
 ```bash
-git clone git@github.com:SHANDZIN/monkeydhbot.git ~/bot && cd ~/bot
-chmod +x oracle/*.sh && ./oracle/install.sh
+git clone git@github.com:SHANDZIN/monkeydhbot.git ~/bot
+cd ~/bot
+chmod +x oracle/*.sh
+./oracle/install.sh
 ```
 
-O `install.sh` instala `python3-venv`, `ffmpeg`, `aria2`, `nodejs` e `git`
-(builds `arm64` via apt), cria a venv, configura downloads na RAM
-(`/dev/shm/bot-tmp`, zero disco e mais rápido no ffmpeg) e registra o
-serviço systemd `bot` (restart automático + journal limitado a 100MB).
+O instalador prepara o ambiente Python, as ferramentas de mídia e o serviço `bot` no systemd. Também cria o arquivo `.env` a partir de [oracle/env.example](oracle/env.example), caso ele ainda não exista.
 
-### 2. Configuração (.env)
+## Configuração
+
+Edite o arquivo na pasta do projeto:
 
 ```bash
-nano .env   # copiado de oracle/env.example no install
+nano .env
 ```
 
+Preencha as credenciais:
+
+```dotenv
+BOT_TOKEN=seu_token_do_BotFather
+OWNER_ID=seu_id_numerico_do_Telegram
+YOUTUBE_API_KEY=
 ```
-BOT_TOKEN=            # obrigatório (@BotFather)
-OWNER_ID=             # seu id (trava /backup, /specs, /atualizar, cookies)
-YOUTUBE_API_KEY=      # opcional, busca reserva
-DL_WORKERS=4          # defaults já otimizados p/ 4c/24GB
+
+`BOT_TOKEN` é obrigatório. `OWNER_ID` libera os comandos administrativos e o envio de cookies para o dono. `YOUTUBE_API_KEY` é opcional e habilita a busca alternativa do YouTube.
+
+Os valores abaixo são os padrões do projeto para a VM de 4 OCPU e 24 GB de RAM:
+
+```dotenv
+DL_WORKERS=4
 DL_THREADS=16
 DL_FRAGMENTS=8
 ARIA_SPLIT=16
+USE_ARIA2=0
 BOT_TMPDIR=/dev/shm/bot-tmp
+PYTHONDONTWRITEBYTECODE=1
 ```
 
-O bot auto-detecta a VM (`/specs` mostra `Oracle Ampere ARM`).
+`DL_WORKERS` controla quantos downloads rodam ao mesmo tempo. `BOT_TMPDIR` define a pasta temporária; o caminho acima usa memória RAM. Em servidores menores, ajuste a concorrência e a pasta conforme os recursos disponíveis.
 
-### 3. Subir e acompanhar
+### Cookies do YouTube
 
-```bash
-sudo systemctl start bot && sudo journalctl -u bot -f
+Como dono, envie um arquivo `cookies.txt` no formato Netscape no privado do bot. Ele substitui os cookies anteriores e é usado apenas no YouTube. O Instagram é acessado sem login.
+
+### Telegram Bot API local
+
+Se você já possui um servidor Telegram Bot API local configurado, adicione:
+
+```dotenv
+USE_LOCAL_API=true
+LOCAL_API_URL=http://localhost:8081
 ```
 
-Confirme no Telegram (como dono): `/specs` (4 cores / ~24GB) e `/speed`.
+Com essa opção, o código do bot utiliza um teto de envio de 1900 MB; sem ela, utiliza 48 MB. O instalador deste projeto não instala o servidor Bot API.
 
-### 4. Repo privado (SSH, uma vez só)
+## Iniciar e acompanhar
 
-O `/atualizar` faz `git pull` na VM, então repo privado precisa de auth
-não-interativa. Rode **como o mesmo usuário do serviço** (`User=` no
-`bot.service`, geralmente o seu login):
+Depois de salvar o `.env`:
 
 ```bash
-./oracle/git-ssh.sh
-# cadastre a chave exibida em GitHub > SHANDZIN/monkeydhbot > Settings > Deploy keys (read-only)
-./oracle/git-ssh.sh --test   # esperado: "Hi USER! You've successfully authenticated"
+sudo systemctl start bot
+sudo systemctl status bot
+sudo journalctl -u bot -f
+```
+
+O serviço fica habilitado para iniciar com a VM. Após alterar o `.env`, reinicie:
+
+```bash
 sudo systemctl restart bot
 ```
 
-### 5. Atualizar e reiniciar
+Para parar o bot, use `sudo systemctl stop bot`. Para conferir os recursos do servidor, execute `./oracle/check.sh`.
 
-- `/atualizar` (dono, no Telegram): `git pull` + `pip install` + restart.
-  Se o `pip` falhar, ele **não reinicia** (mantém a versão antiga).
-- `/reiniciar` (dono): só reinicia, sem `git pull`. Funciona sob systemd.
-- Via SSH: `./oracle/update.sh` (pull + deps + `systemctl restart`) e
-  `./oracle/check.sh` (CPU/RAM/disco/rede + dica de expansão de disco).
+## Atualização
 
-### 6. Problemas comuns
-
-- `/atualizar` diz "privado sem auth": refaça o passo 4 com o usuário certo
-  (`whoami` ≠ usuário do serviço é a causa mais comum).
-- Disco cheio (`df -h /`): a Oracle dá até 200GB grátis no boot volume.
-  Amplie no console OCI (volume de inicialização → 100-150GB) e na VM:
-  `sudo growpart /dev/sda 1 && sudo resize2fs /dev/sda1` (ajuste o device
-  via `lsblk` se for diferente).
-- YouTube pedindo login / qualidade baixa: mande um `cookies.txt`
-  Netscape no PV do bot (ele substitui os cookies do YouTube e ativa na hora) — `🍪` no log do boot mostra o status.
-- Instagram falhando ("empty media response"): o acesso é sempre anônimo e
-  só posts públicos são suportados. Cookies enviados ao bot são usados apenas
-  no YouTube. Posts de foto (Insta/X) são enviados como foto/álbum.
-- Não use Docker aqui: a imagem come ~1GB à toa; systemd + venv é mais leve.
-
-
-## Testes locais
-
-Com as dependências instaladas, execute dentro da pasta do projeto:
+Para preparar o acesso SSH do serviço ao repositório privado, execute como o mesmo usuário usado na instalação:
 
 ```bash
-.venv/bin/python -m unittest discover -s tests -v
+./oracle/git-ssh.sh
+./oracle/git-ssh.sh --test
 ```
 
-Os testes usam respostas simuladas para Telegram e sites, bancos temporários e
-partidas geradas localmente. Não iniciam o bot nem enviam mensagens reais.
-Downloads e autenticação nos serviços externos ainda precisam de validação
-no ambiente de uso.
+Durante a configuração, cadastre a chave pública exibida nas **Deploy keys** do repositório, com acesso somente de leitura.
 
-No jogo da memória, cliques de uma rodada anterior são descartados. Em grupos,
-pares diferentes permanecem visíveis até a próxima escolha, evitando uma edição
-extra para escondê-los. O bot também espaça mais as atualizações em grupos e
-avisa quando precisa aguardar o Telegram. Os
-[limites do Telegram](https://core.telegram.org/bots/faq#my-bot-is-hitting-limits-how-do-i-avoid-this)
-continuam se aplicando.
+Para atualizar o código, instalar as dependências e reiniciar:
 
-As correções de captura, coroação e contagem de lances nas damas seguem as
-[regras da Confederação Brasileira de Damas](https://midiasstoragesec.blob.core.windows.net/001/2019/04/cbjd-regras-damas-010113.pdf).
+```bash
+./oracle/update.sh
+```
 
-Mídias que permanecerem em outros formatos após a conversão são enviadas como
-arquivo, preservando a extensão original, conforme os formatos aceitos pela
-[API do Telegram](https://core.telegram.org/bots/api#sendvideo).
+Pelo Telegram, o dono também pode usar `/atualizar` ou `/reiniciar`.
+
+## Backup
+
+Use `/backup` no Telegram como dono para receber os bancos do bot. Para restaurar um banco, responda ao arquivo `.db` com `/restaurar` e depois use `/reiniciar`.
+
+## Logs privados
+
+Configure `OWNER_ID` e envie `/start` no privado do bot. Depois, use `/logs` para receber um `.txt` com as últimas 300 linhas ou `/logs 1000` para pedir mais contexto (até 2000 linhas). Mesmo chamado em um grupo, o arquivo vai somente para o privado do dono.
+
+Erros registrados também geram relatórios automáticos, com horário, revisão do código, detalhes da falha e contexto recente. Configure no `.env`:
+
+```dotenv
+LOG_ERROR_ALERTS=true
+LOG_ERROR_INTERVAL=300
+```
+
+`LOG_ERROR_INTERVAL` é o intervalo mínimo, em segundos, entre relatórios automáticos; ocorrências próximas são agrupadas. Use `LOG_ERROR_ALERTS=false` para manter apenas a consulta por `/logs`. Reinicie após alterar essas opções.
+
+Os registros ficam em `logs/`, com rotação de três arquivos de aproximadamente 2 MB cada. Os relatórios ocultam credenciais conhecidas e não incluem o conteúdo completo das mensagens recebidas. Se o Telegram estiver indisponível, o bot mantém os erros pendentes e tenta entregá-los depois, enquanto o processo continuar rodando.

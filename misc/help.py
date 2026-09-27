@@ -1,6 +1,7 @@
 """Menu /help com botões por comando."""
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
+from utils import owner_id
 
 TOPICS = {
     "yt": ("Midias", (
@@ -27,6 +28,11 @@ TOPICS = {
 ORDER = ("yt", "kang", "jogar", "d")
 
 FOOTER = "\n\n➕ <b>/dolar</b> cotações • <b>/clima cidade</b> tempo"
+
+
+def _footer(uid):
+    admin = "\n\n🔧 <b>/logs</b> — receber diagnóstico no privado." if uid == owner_id() else ""
+    return FOOTER + admin
 
 
 _owners = {}
@@ -61,7 +67,7 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.message or not update.effective_user:
         return
     m = await update.message.reply_text(
-        "🐒 <b>Ajuda</b> — toque em um comando para ver como usar:" + FOOTER,
+        "🐒 <b>Ajuda</b> — toque em um comando para ver como usar:" + _footer(update.effective_user.id),
         parse_mode='HTML', reply_markup=_menu())
     _remember(m.chat_id, m.message_id, update.effective_user.id)
 
@@ -88,7 +94,7 @@ async def help_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             _owners.pop(key, None)
         elif arg == "back":
             await query.edit_message_text(
-                "🐒 <b>Ajuda</b> — toque em um comando para ver como usar:" + FOOTER,
+                "🐒 <b>Ajuda</b> — toque em um comando para ver como usar:" + _footer(query.from_user.id),
                 parse_mode='HTML', reply_markup=_menu())
         elif arg in TOPICS:
             title, body = TOPICS[arg]

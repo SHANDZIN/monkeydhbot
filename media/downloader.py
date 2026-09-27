@@ -1,4 +1,5 @@
 import os
+import logging
 import re
 import html
 import math
@@ -16,6 +17,8 @@ import subprocess
 import threading as _th
 import concurrent.futures
 from asyncio import Queue
+
+logger = logging.getLogger(__name__)
 
 def _int_env(key, default):
     try:
@@ -990,7 +993,7 @@ async def _send_post_photos(context, chat_id, status_msg, title, url, urls, stop
             except Exception:
                 pass
         except Exception as e:
-            print(f"Erro Upload foto: {e}")
+            logger.exception("Falha no envio das fotos | chat=%s", chat_id)
             await edit_status(status_msg, f"❌ Erro no envio das fotos: {md_esc(str(e)[:300])}")
         finally:
             stop_action()
@@ -1116,7 +1119,7 @@ async def download_worker():
         try:
             await process_download(*data)
         except Exception as e:
-            print(f"Erro Worker YouTube: {e}")
+            logger.exception("Falha no worker de download | modo=%s", data[4])
             await edit_status(data[3], "❌ Não consegui concluir o download. Tente novamente.")
         finally:
             active_downloads.discard((data[2], data[4]))
@@ -1164,6 +1167,7 @@ async def _process_download(update, context, url, status_msg, mode, resolution,
                 cap_h = 720
 
         async def _fail(last_err):
+            logger.error("Download não concluído | modo=%s | motivo=%s", mode, last_err)
             msg = "❌ Falha no download."
             low = (last_err or "").lower()
             if "instagram" in low and ("video info extraction failed" in low
@@ -1236,7 +1240,7 @@ async def _process_download(update, context, url, status_msg, mode, resolution,
                         break
                 except Exception as e:
                     last_err = str(e)[:500]
-                    print(f"Extração falhou (tent. {attempt}): {last_err[:150]}")
+                    logger.warning("Extração falhou | tentativa=%s", attempt, exc_info=True)
                     if 'impersonate' in last_err.lower():
 
                         disable_impersonate()
@@ -1325,7 +1329,7 @@ async def _process_download(update, context, url, status_msg, mode, resolution,
                     break
             except Exception as e:
                 last_err = str(e)[:500]
-                print(f"Download falhou (tent. {attempt}): {last_err[:150]}")
+                logger.warning("Download falhou | tentativa=%s", attempt, exc_info=True)
                 if 'impersonate' in last_err.lower():
                     disable_impersonate()
                     ydl_opts.pop('impersonate', None)
@@ -1530,7 +1534,7 @@ async def _process_download(update, context, url, status_msg, mode, resolution,
             except Exception:
                 pass
         except Exception as e:
-            print(f"Erro Upload: {e}")
+            logger.exception("Falha no envio da mídia | chat=%s modo=%s", chat_id, mode)
             await edit_status(status_msg, f"❌ Erro no envio: {md_esc(str(e)[:300])}")
         finally:
             stop_action()

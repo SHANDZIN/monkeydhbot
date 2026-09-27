@@ -1,5 +1,6 @@
 """Jogo da memória solo inline: 8 pares, conta jogadas e tempo, top 5."""
 import os
+import logging
 import re
 import time
 import uuid
@@ -25,6 +26,7 @@ BASE_MEM = os.path.dirname(os.path.abspath(__file__))
 DB_MEM = os.path.join(BASE_MEM, "memoria.db")
 
 jogos_mem = {}
+logger = logging.getLogger(__name__)
 
 
 # Uma única tarefa por tabuleiro edita a mensagem. O timer apenas altera estado.
@@ -40,7 +42,8 @@ def _tarefa(coro):
     def concluida(done):
         _tarefas_mem.discard(done)
         if not done.cancelled() and (error := done.exception()) is not None:
-            print(f"Erro memória: {error}")
+            logger.error("Falha na tarefa do jogo da memória",
+                         exc_info=(type(error), error, error.__traceback__))
 
     task.add_done_callback(concluida)
     return task
@@ -151,12 +154,12 @@ async def _renderizar(g, tok):
             continue  # Respeita todo o prazo e reenvia o estado mais recente.
         except BadRequest as error:
             if 'message is not modified' not in str(error).lower():
-                print(f"Erro memória: {error}")
+                logger.exception("Não foi possível atualizar o tabuleiro da memória")
                 return
         except NetworkError as error:
             failures += 1
             if failures > 3:
-                print(f"Erro memória: {error}")
+                logger.exception("Falha de rede ao atualizar o tabuleiro da memória")
                 return  # O próximo clique retoma a atualização pendente.
             await asyncio.sleep(2 ** (failures - 1))
             continue
@@ -486,8 +489,8 @@ async def callback_memoria(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     try:
                         rec = _salva_recorde(uid, g['nome'], g['jogadas'], segs)
                         recorde = '🏆 **Novo recorde!**' if rec else ''
-                    except sqlite3.Error as error:
-                        print(f'Erro ao salvar recorde da memória: {error}')
+                    except sqlite3.Error:
+                        logger.exception("Falha ao salvar o recorde da memória")
                         recorde = '⚠️ Partida concluída, mas não consegui salvar o recorde.'
                     g['status'] = 'over'
                     g['resultado'] = (

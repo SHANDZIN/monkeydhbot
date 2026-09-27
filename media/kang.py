@@ -1,4 +1,5 @@
 import io
+import logging
 import os
 import re
 import time
@@ -17,6 +18,7 @@ from telegram import (
 from telegram.ext import ContextTypes
 
 DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kang.db")
+logger = logging.getLogger(__name__)
 
 
 def _kang_tmp_base():
@@ -758,8 +760,7 @@ async def cmd_kang(update: Update, context: ContextTypes.DEFAULT_TYPE):
             except Exception:
                 await status.edit_text("❌ Dê /start no privado do bot e tente de novo.")
             return
-        import traceback
-        traceback.print_exc()
+        logger.exception("Falha ao preparar figurinha")
         await status.edit_text("❌ Erro interno ao roubar figurinha.")
 
 
@@ -946,8 +947,7 @@ async def callback_kang(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 except Exception:
                     pass
             return
-        import traceback
-        traceback.print_exc()
+        logger.exception("Falha ao salvar figurinha no pacote")
         try:
             await query.edit_message_text("❌ Erro interno ao roubar figurinha.")
         except Exception:

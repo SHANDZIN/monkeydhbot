@@ -1,4 +1,5 @@
 import re
+import logging
 import time
 import asyncio
 import sqlite3
@@ -10,6 +11,7 @@ from utils import moedas_texto, clima_chats, clima_texto, owner_id
 
 BASE_ROT = os.path.dirname(os.path.abspath(__file__))
 DB_ROT = os.path.join(BASE_ROT, "rotina.db")
+logger = logging.getLogger(__name__)
 
 def _db():
     conn = sqlite3.connect(DB_ROT, timeout=15)
@@ -51,7 +53,7 @@ async def contar_msg(update: Update, context: ContextTypes.DEFAULT_TYPE):
         finally:
             conn.close()
     except Exception:
-        pass
+        logger.exception("Falha ao registrar contagem de mensagens")
 
 
 def _top(chat_id, dias, limite=5):
@@ -98,7 +100,7 @@ def _vacuum(path):
                 conn.close()
             return os.path.getsize(path)
     except Exception as e:
-        print(f"limpeza: VACUUM falhou em {path}: {str(e)[:100]}")
+        logger.exception("Falha ao compactar banco | arquivo=%s", os.path.basename(path))
     return -1
 
 
@@ -192,6 +194,7 @@ async def cmd_restaurar(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await asyncio.to_thread(_copiar_db, backup, dest, True)
         await msg.reply_text(f"✅ `{doc.file_name}` restaurado. Reinicie com /reiniciar.")
     except Exception as e:
+        logger.exception("Falha ao restaurar banco | arquivo=%s", doc.file_name)
         await msg.reply_text(f"❌ Falha ao restaurar: {str(e)[:150]}")
 
 
@@ -212,7 +215,7 @@ async def limpeza_diaria():
                 finally:
                     conn.close()
         except Exception as e:
-            print(f"limpeza: expiração do cache falhou: {str(e)[:100]}")
+            logger.exception("Falha ao expirar cache")
         for p in _db_files():
             sz = _vacuum(p)
             if sz >= 0:
@@ -263,7 +266,7 @@ async def _exec_backup(bot, dest):
                         caption=f"🗄️ backup {name} ({time.strftime('%Y-%m-%d')})")
             enviados += 1
         except Exception as e:
-            print(f"backup: {name} falhou: {str(e)[:120]}")
+            logger.exception("Falha no backup | arquivo=%s", name)
     return enviados
 
 
@@ -501,6 +504,6 @@ async def rotina_loop(app):
             if len(enviados) > 200:
 
                 enviados = {e for e in enviados if len(e) > 1 and e[1] == dia}
-        except Exception as e:
-            print(f"Erro rotina: {e}")
+        except Exception:
+            logger.exception("Falha na rotina agendada")
         await asyncio.sleep(30)

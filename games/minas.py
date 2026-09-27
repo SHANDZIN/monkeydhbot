@@ -1,5 +1,6 @@
 """Campo minado 5x5 solo inline: bandeiras, timer e top 5."""
 import os
+import logging
 import re
 import time
 import uuid
@@ -17,6 +18,7 @@ BASE_MINAS = os.path.dirname(os.path.abspath(__file__))
 DB_MINAS = os.path.join(BASE_MINAS, "minas.db")
 
 jogos_minas = {}
+logger = logging.getLogger(__name__)
 
 
 def _safe(nome):
@@ -357,8 +359,8 @@ async def callback_minas(update: Update, context: ContextTypes.DEFAULT_TYPE):
             try:
                 rec = _salva_recorde(uid, g['nome'], segs)
                 recorde = "🏆 **Novo recorde!**" if rec else ""
-            except sqlite3.Error as error:
-                print(f"Erro ao salvar recorde do minado: {error}")
+            except sqlite3.Error:
+                logger.exception("Falha ao salvar o recorde do minado")
                 recorde = "⚠️ Partida concluída, mas não consegui salvar o recorde."
             g['status'] = 'over'
             g['resultado'] = (f"🏆 **Campo limpo!**\n"

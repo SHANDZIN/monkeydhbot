@@ -3,6 +3,7 @@ import gc
 import asyncio
 import warnings
 import time
+import logging
 
 from telegram import Update
 from telegram.ext import (
@@ -17,6 +18,11 @@ from telegram.ext import (
 from dotenv import load_dotenv
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 load_dotenv(os.path.join(BASE_DIR, ".env"), override=True)
+from diagnostics import cmd_logs, configure_logging, update_context
+
+# Captura inclusive mensagens emitidas durante os imports, sem efeitos ao importar em testes.
+DIAGNOSTICS = configure_logging(BASE_DIR) if __name__ == "__main__" else None
+logger = logging.getLogger(__name__)
 from games.forca import callback_forca
 from media.kang import cmd_kang, callback_kang
 from games.velha import callback_velha
@@ -50,7 +56,7 @@ async def system_maintenance():
             try:
                 await limpeza_diaria()
             except Exception as e:
-                print(f"limpeza: {e}")
+                logger.exception("Falha na limpeza diária")
 
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -63,6 +69,9 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 async def on_startup(app):
+    if DIAGNOSTICS is not None:
+        app.bot_data["_diagnostics"] = DIAGNOSTICS
+        DIAGNOSTICS.start(app.bot)
     tasks = app.bot_data.setdefault("_background_tasks", [])
     for _ in range(N_DL_WORKERS):
         tasks.append(app.create_task(download_worker()))
@@ -79,7 +88,7 @@ async def on_startup(app):
                 d.get("text", "✅ Reiniciado com sucesso."),
                 chat_id=d["chat"], message_id=d["msg"])
     except Exception as e:
-        print(f"aviso restart: {e}")
+        logger.warning("Não foi possível confirmar o reinício: %s", e)
     if YOUTUBE_API_KEY:
         await api_selftest()
 
@@ -91,6 +100,9 @@ async def on_shutdown(app):
         task.cancel()
     if tasks:
         await asyncio.gather(*tasks, return_exceptions=True)
+    service = app.bot_data.get("_diagnostics")
+    if service is not None:
+        await service.stop()
 
 
 async def on_error(update, context):
@@ -104,7 +116,9 @@ async def on_error(update, context):
     )
     if benign:
         return
-    print(f"⚠️ Erro não tratado: {err[:300]}")
+    error = context.error
+    logger.error("Erro não tratado | %s", update_context(update),
+                 exc_info=(type(error), error, error.__traceback__))
 
 def main():
     if not BOT_TOKEN:
@@ -164,6 +178,7 @@ def main():
     app.add_handler(CommandHandler("speed", cmd_speed, block=False))
     app.add_handler(CommandHandler("specs", cmd_specs))
     app.add_handler(CommandHandler("backup", cmd_backup))
+    app.add_handler(CommandHandler("logs", cmd_logs, block=False))
     app.add_handler(CommandHandler("restaurar", cmd_restaurar))
     app.add_handler(CommandHandler("reiniciar", cmd_restart))
     app.add_handler(CommandHandler("atualizar", cmd_atualizar))
@@ -185,5 +200,12 @@ def main():
     app.run_polling(drop_pending_updates=True)
 
 if __name__ == "__main__":
-    print(f"🐒 MONKEYDHBOT : RODANDO...")
-    main()
+    try:
+        logger.info("MonkeyDhBot iniciando")
+        main()
+    except Exception:
+        logger.exception("O processo do bot foi encerrado por uma falha")
+        raise SystemExit(1)
+    finally:
+        if DIAGNOSTICS is not None:
+            DIAGNOSTICS.close()

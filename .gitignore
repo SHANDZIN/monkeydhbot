@@ -15,3 +15,6 @@ venv/
 
 # Downloads
 /downloads/
+
+# Diagnósticos locais
+/logs/
