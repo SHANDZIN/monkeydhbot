@@ -249,6 +249,9 @@ async def callback_minas(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if act == 'pback':
+        if g['status'] != 'menu':
+            await query.answer("O jogo já começou.")
+            return
         if uid != g['uid']:
             await query.answer("Só quem chamou pode usar este menu.")
             return
@@ -351,11 +354,16 @@ async def callback_minas(update: Update, context: ContextTypes.DEFAULT_TYPE):
         _revelar(g, pos, sum(1 for v in _vizinhos(pos) if v in g['minas']))
         if len(g['abertas']) == TAM * TAM - NMINAS:
             segs = _tempo(g)
-            rec = _salva_recorde(uid, g['nome'], segs)
+            try:
+                rec = _salva_recorde(uid, g['nome'], segs)
+                recorde = "🏆 **Novo recorde!**" if rec else ""
+            except sqlite3.Error as error:
+                print(f"Erro ao salvar recorde do minado: {error}")
+                recorde = "⚠️ Partida concluída, mas não consegui salvar o recorde."
             g['status'] = 'over'
             g['resultado'] = (f"🏆 **Campo limpo!**\n"
                               f"👤 {g['nome']} • ⏱️ {_segs_fmt(segs)}\n"
-                              + ("🏆 **Novo recorde!**" if rec else ""))
+                              + recorde)
         await query.edit_message_text(_texto(g), reply_markup=_teclado(g, tok), parse_mode='Markdown')
         await query.answer()
         return

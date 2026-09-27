@@ -5,6 +5,7 @@ import time
 import uuid
 import random
 import asyncio
+import math
 import sqlite3
 from datetime import timedelta
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
@@ -16,6 +17,7 @@ TAM = 16
 TTL_SEGUNDOS = 2 * 3600
 MAX_JOGOS = 200
 INTERVALO_EDICAO = 1.1
+INTERVALO_GRUPO = 3.1
 AGRUPAR_CLIQUES = 0.12
 TEMPO_PAR = 1.2
 
@@ -77,7 +79,8 @@ async def _responder(query, *args, **kwargs):
 async def _esperar_edicao(chat_id):
     while True:
         now = time.monotonic()
-        next_at, interval = _ritmo_chat.get(chat_id, (0.0, INTERVALO_EDICAO))
+        base = INTERVALO_GRUPO if chat_id < 0 else INTERVALO_EDICAO
+        next_at, interval = _ritmo_chat.get(chat_id, (0.0, base))
         delay = max(next_at, _bloqueado_ate) - now
         if delay > 0:
             await asyncio.sleep(delay)
@@ -86,8 +89,20 @@ async def _esperar_edicao(chat_id):
         return
 
 
+def _aviso_espera(query):
+    now = time.monotonic()
+    remaining = _bloqueado_ate - now
+    if remaining > 0:
+        return f'⏳ Telegram pediu uma pausa de {math.ceil(remaining)}s. A partida continua depois.'
+    next_at, _ = _ritmo_chat.get(query.message.chat.id, (0.0, 0.0))
+    if next_at > now + 0.2:
+        return f'⏳ Atualizando as cartas em cerca de {math.ceil(next_at - now)}s.'
+    return '⏳ Aguarde as cartas aparecerem antes da próxima jogada.'
+
+
 def _agendar_view(query, g, tok, mudou=True):
     g['_query'] = query
+    g['_chat_id'] = query.message.chat.id
     if mudou:
         g['_revision'] = g.get('_revision', 0) + 1
     if g.get('_revision', 0) == g.get('_rendered', 0):
@@ -104,6 +119,7 @@ async def _esconder_par(g, tok, token):
         return
     g['abertas'] = []
     g['fechar'] = ()
+    g['_turn'] = g.get('_turn', 0) + 1
     g['_pair_token'] = None
     g['_visible_pair'] = None
     _agendar_view(g['_query'], g, tok)
@@ -129,8 +145,9 @@ async def _renderizar(g, tok):
             if isinstance(delay, timedelta):
                 delay = delay.total_seconds()
             _bloqueado_ate = max(_bloqueado_ate, time.monotonic() + float(delay) + 0.1)
-            next_at, interval = _ritmo_chat.get(chat_id, (0.0, INTERVALO_EDICAO))
-            _ritmo_chat[chat_id] = (next_at, min(3.1, max(INTERVALO_EDICAO, interval) * 1.5))
+            base = INTERVALO_GRUPO if chat_id < 0 else INTERVALO_EDICAO
+            next_at, interval = _ritmo_chat.get(chat_id, (0.0, base))
+            _ritmo_chat[chat_id] = (next_at, min(base * 3, max(base, interval) * 1.5))
             continue  # Respeita todo o prazo e reenvia o estado mais recente.
         except BadRequest as error:
             if 'message is not modified' not in str(error).lower():
@@ -147,7 +164,8 @@ async def _renderizar(g, tok):
         failures = 0
         if pair_token is not None and g.get('_pair_token') is pair_token:
             g['_visible_pair'] = pair_token
-            if g.get('_hide_token') is not pair_token:
+            # Em grupos, fechar junto com a próxima escolha poupa uma edição por erro.
+            if chat_id >= 0 and g.get('_hide_token') is not pair_token:
                 g['_hide_token'] = pair_token
                 g['_hide_task'] = _tarefa(_esconder_par(g, tok, pair_token))
 
@@ -235,9 +253,11 @@ def _texto(g):
     if g['status'] == 'over':
         return g['resultado']
     pares = len(g['ok']) // 2
+    instrucao = ("\nPares diferentes fecham ao escolher a próxima carta."
+                 if g.get('_chat_id', 0) < 0 else "")
     return (f"🃏 **Jogo da Memória**\n"
             f"👤 {g['nome']} • 🎯 {pares}/8 pares • "
-            f"👆 {g['jogadas']} jogadas • ⏱️ {_tempo(g)}s")
+            f"👆 {g['jogadas']} jogadas • ⏱️ {_tempo(g)}s{instrucao}")
 
 
 def _teclado(g, tok):
@@ -262,7 +282,7 @@ def _teclado(g, tok):
         for c in range(4):
             pos = r * 4 + c
             label = g['baralho'][pos] if (pos in g['ok'] or pos in g['abertas']) else "❓"
-            row.append(InlineKeyboardButton(label, callback_data=f"mm_{tok}_c{pos}"))
+            row.append(InlineKeyboardButton(label, callback_data=f"mm_{tok}_c{pos}:{g.get('_turn', 0)}"))
         kb.append(row)
     kb.append([InlineKeyboardButton("🚫 Encerrar", callback_data=f"mm_{tok}_cancel")])
     return InlineKeyboardMarkup(kb)
@@ -291,6 +311,7 @@ async def cmd_memoria(update: Update, context: ContextTypes.DEFAULT_TYPE, query=
 
 
 def _iniciar(g):
+    g['_turn'] = g.get('_turn', 0) + 1
     g['_pair_token'] = None
     g['_visible_pair'] = None
     g['_hide_token'] = None
@@ -411,7 +432,9 @@ async def callback_memoria(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if act.startswith('c'):
         try:
-            pos = int(act[1:])
+            cell, sep, turn = act[1:].partition(':')
+            pos = int(cell)
+            turn = int(turn) if sep else None
         except ValueError:
             await _responder(query)
             return
@@ -425,18 +448,26 @@ async def callback_memoria(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await _responder(query)
             return
         _agendar_view(query, g, tok, mudou=False)
+        # Um clique recebido depois de virar/esconder o par pertence à tela antiga.
+        if turn is not None and turn != g.get('_turn', 0):
+            await _responder(query, _aviso_espera(query))
+            return
+        if time.monotonic() < _bloqueado_ate:
+            await _responder(query, _aviso_espera(query))
+            return
         if pos in g['ok']:
             await _responder(query)
             return
         if g['fechar']:
             if g.get('_visible_pair') is not g.get('_pair_token'):
-                await _responder(query, "Aguarde as duas cartas aparecerem.")
+                await _responder(query, _aviso_espera(query))
                 return
             task = g.pop('_hide_task', None)
             if task is not None:
                 task.cancel()
             g['abertas'] = []
             g['fechar'] = ()
+            g['_turn'] = g.get('_turn', 0) + 1
             g['_pair_token'] = None
             g['_visible_pair'] = None
         if pos in g['abertas']:
@@ -449,20 +480,28 @@ async def callback_memoria(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if g['baralho'][a] == g['baralho'][b]:
                 g['ok'] = g['ok'] | {a, b}
                 g['abertas'] = []
+                g['_turn'] = g.get('_turn', 0) + 1
                 if len(g['ok']) == TAM:
                     segs = _tempo(g)
-                    rec = _salva_recorde(uid, g['nome'], g['jogadas'], segs)
+                    try:
+                        rec = _salva_recorde(uid, g['nome'], g['jogadas'], segs)
+                        recorde = '🏆 **Novo recorde!**' if rec else ''
+                    except sqlite3.Error as error:
+                        print(f'Erro ao salvar recorde da memória: {error}')
+                        recorde = '⚠️ Partida concluída, mas não consegui salvar o recorde.'
                     g['status'] = 'over'
                     g['resultado'] = (
                         f"🃏 **Memória completa!**\n"
                         f"👤 {g['nome']} • 👆 {g['jogadas']} jogadas • ⏱️ {segs}s\n"
-                        + ("🏆 **Novo recorde!**" if rec else ""))
+                        + recorde)
             else:
                 g['fechar'] = (a, b)
                 g['_pair_token'] = object()
                 g['_visible_pair'] = None
         _agendar_view(query, g, tok)
-        await _responder(query)
+        next_at, _ = _ritmo_chat.get(query.message.chat.id, (0.0, 0.0))
+        aviso = _aviso_espera(query) if next_at > time.monotonic() + 0.2 else None
+        await _responder(query, aviso)
         return
 
     await _responder(query)

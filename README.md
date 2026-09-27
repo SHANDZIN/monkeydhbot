@@ -99,6 +99,13 @@ partidas geradas localmente. Não iniciam o bot nem enviam mensagens reais.
 Downloads e autenticação nos serviços externos ainda precisam de validação
 no ambiente de uso.
 
+No jogo da memória, cliques de uma rodada anterior são descartados. Em grupos,
+pares diferentes permanecem visíveis até a próxima escolha, evitando uma edição
+extra para escondê-los. O bot também espaça mais as atualizações em grupos e
+avisa quando precisa aguardar o Telegram. Os
+[limites do Telegram](https://core.telegram.org/bots/faq#my-bot-is-hitting-limits-how-do-i-avoid-this)
+continuam se aplicando.
+
 As correções de captura, coroação e contagem de lances nas damas seguem as
 [regras da Confederação Brasileira de Damas](https://midiasstoragesec.blob.core.windows.net/001/2019/04/cbjd-regras-damas-010113.pdf).
 

@@ -83,6 +83,8 @@ async def callback_lobby(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except Exception:
             pass
         return
+    # Os botões antigos do lobby não podem substituir uma partida em andamento.
+    donos_lobby.pop(key, None)
     try:
         await query.answer()
     except Exception:

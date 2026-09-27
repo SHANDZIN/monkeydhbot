@@ -87,16 +87,20 @@ def handle_flood_wait(seconds: int):
 
 async def wait_for_send_slot(chat_id):
     """Pacing por chat + espera global de flood (não-bloqueante p/ o loop)."""
-    now = time.time()
-    with _send_lock:
-        wait_until = _flood_wait_until
-        slot = _next_allowed_by_chat.get(chat_id, 0.0)
-        send_at = max(now, wait_until, slot)
-        _next_allowed_by_chat[chat_id] = send_at + _SEND_INTERVAL
-        if len(_next_allowed_by_chat) > 2000:
-            _next_allowed_by_chat.clear()
-    delay = send_at - now
-    if delay > 0:
+    while True:
+        now = time.time()
+        with _send_lock:
+            slot = _next_allowed_by_chat.get(chat_id, 0.0)
+            delay = max(_flood_wait_until, slot) - now
+            if delay <= 0:
+                _next_allowed_by_chat[chat_id] = now + _SEND_INTERVAL
+                if len(_next_allowed_by_chat) > 2000:
+                    expired = [cid for cid, deadline in _next_allowed_by_chat.items()
+                               if deadline <= now]
+                    for cid in expired:
+                        _next_allowed_by_chat.pop(cid, None)
+                return
+        # Outro envio pode receber um 429 durante o sono. Revalidar antes de enviar.
         await asyncio.sleep(delay)
 
 

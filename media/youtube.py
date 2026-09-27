@@ -259,6 +259,48 @@ def get_slide_keyboard(index, total, sid, state="main"):
     return InlineKeyboardMarkup(kb)
 
 
+async def _download_selection(update, context, query, url, mode, res, title):
+    """A espera de cache/flood não pode ocupar o processador dos callbacks."""
+    queued = False
+    try:
+        chat_id = update.effective_chat.id
+        cache_resolution = res if mode == 'video' and is_youtube_url(url) else None
+        fid = get_cached_kind(url, mode, cache_resolution)
+        if fid:
+            try:
+                if mode == 'audio':
+                    await send_with_retry(
+                        lambda: query.message.reply_audio(audio=fid), chat_id, "reenvio áudio")
+                else:
+                    await send_with_retry(
+                        lambda: query.message.reply_video(video=fid, supports_streaming=True),
+                        chat_id, "reenvio vídeo")
+            except Exception:
+                pass  # Cache inválido: baixa de novo.
+            else:
+                return
+
+        # Cada pedido tem seu próprio status; o carrossel continua navegável.
+        ctok = uuid.uuid4().hex[:6]
+        keyboard = InlineKeyboardMarkup([[
+            InlineKeyboardButton("❌ Cancelar download", callback_data=f"ytx:{ctok}")]])
+        status = await send_with_retry(
+            lambda: query.message.reply_text(
+                "⚡ Na fila! Aguarde o download. 🙏", reply_markup=keyboard),
+            chat_id, "status do download")
+        tup = (update, context, url, status, mode, res, title)
+        cancel_tokens[ctok] = {'job': tup, 'owner': query.from_user.id}
+        try:
+            download_queue.put_nowait(tup)
+        except BaseException:
+            cancel_tokens.pop(ctok, None)
+            raise
+        queued = True  # O worker passa a ser responsável por liberar a reserva.
+    finally:
+        if not queued:
+            active_downloads.discard((url, mode))
+
+
 async def youtube_button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     if not query or not query.data:
@@ -375,50 +417,14 @@ async def youtube_button_handler(update: Update, context: ContextTypes.DEFAULT_T
             if mode == 'video' and res not in ("720", "1080"):
                 await query.answer("❌ Resolução inválida.")
                 return
-            chat_id = update.effective_chat.id
-
-
-            cache_resolution = res if mode == 'video' and is_youtube_url(url) else None
-            fid = get_cached_kind(url, mode, cache_resolution)
-            if fid:
-                try:
-                    if mode == 'audio':
-                        await send_with_retry(
-                            lambda: query.message.reply_audio(audio=fid),
-                            chat_id, "reenvio áudio")
-                    else:
-                        await send_with_retry(
-                            lambda: query.message.reply_video(
-                                video=fid, supports_streaming=True),
-                            chat_id, "reenvio vídeo")
-                except Exception:
-                    pass
-                else:
-                    try:
-                        await query.answer("⚡ Do cache!")
-                    except Exception:
-                        pass
-                    return
-
-
             active_downloads.add((url, mode))
             try:
-                await query.edit_message_caption("⚡ Na fila! Aguarde o download. 🙏")
+                context.application.create_task(_download_selection(
+                    update, context, query, url, mode, res, item.get('title', 'media')),
+                    update=update)
             except Exception:
-                pass
-
-            tup = (update, context, url, query.message, mode, res, item.get('title', 'media'))
-            await download_queue.put(tup)
-            ctok = uuid.uuid4().hex[:6]
-            cancel_tokens[ctok] = {'job': tup, 'owner': query.from_user.id}
-            if len(cancel_tokens) > 200:
-                cancel_tokens.pop(next(iter(cancel_tokens)), None)
-            try:
-                await query.edit_message_reply_markup(InlineKeyboardMarkup(
-                    [[InlineKeyboardButton("❌ Cancelar download", callback_data=f"ytx:{ctok}")]]
-                ))
-            except Exception:
-                pass
+                active_downloads.discard((url, mode))
+                raise
 
     except Exception as e:
         print(f"Erro Callback: {e}")
