@@ -4,7 +4,7 @@ import os
 import re
 import sqlite3
 import time
-from datetime import datetime, timedelta, timezone
+from misc.cotacoes import moedas_texto
 from telegram import Update
 from telegram.ext import ContextTypes
 from telegram.helpers import escape_markdown
@@ -47,125 +47,6 @@ def clima_chats():
         conn.close()
 
 
-_MOEDAS_CACHE = {"ts": 0.0, "texto": None}
-MOEDAS_TTL = 15 * 60
-
-
-async def _ptax_dia(client, dia, moeda="USD"):
-    """Boletins PTAX do dia (vazio em fim de semana/feriado)."""
-    ds = dia.strftime("%m-%d-%Y")
-    r = await client.get(
-        "https://olinda.bcb.gov.br/olinda/servico/PTAX/versao/v1/odata/"
-        f"CotacaoMoedaDia(moeda=@moeda,dataCotacao=@dataCotacao)"
-        f"?@moeda='{moeda}'&@dataCotacao='{ds}'&$top=5&$format=json")
-    r.raise_for_status()
-    return (r.json() or {}).get("value") or []
-
-
-def _ptax_venda(vals):
-    """Venda do fechamento (ou último boletim) + data."""
-    v = next((x for x in reversed(vals) if x.get("tipoBoletim") == "Fechamento"),
-             vals[-1])
-    return float(v["cotacaoVenda"]), (v.get("dataHoraCotacao") or "")[:10]
-
-
-async def _fetch_moeda(client, moeda):
-    """PTAX do BCB: (venda, pct vs dia útil anterior, 'dd/mm')."""
-    base = (datetime.now(timezone.utc) - timedelta(hours=3)).date()
-    vals, d = [], base
-    for _ in range(7):
-        vals = await _ptax_dia(client, d, moeda)
-        if vals:
-            break
-        d -= timedelta(days=1)
-    if not vals:
-        raise ValueError(f"PTAX {moeda} sem dados")
-    venda, data = _ptax_venda(vals)
-    prev = None
-    d2 = d - timedelta(days=1)
-    for _ in range(7):
-        v2 = await _ptax_dia(client, d2, moeda)
-        if v2:
-            prev, _ = _ptax_venda(v2)
-            break
-        d2 -= timedelta(days=1)
-    pct = (venda / prev - 1) * 100 if prev else 0
-    dd = f"{data[8:10]}/{data[5:7]}" if len(data) >= 10 else ""
-    return venda, pct, dd
-
-
-async def _fetch_binance(client):
-    """Binance (sem chave): USDT/BTC/ETH em BRL com variação 24h.
-    USDT ~= dólar ao vivo (negocia 24/7, inclusive fim de semana)."""
-    b = await client.get(
-        "https://api.binance.com/api/v3/ticker/24hr",
-        params={"symbols": '["BTCBRL","ETHBRL","USDTBRL"]'})
-    b.raise_for_status()
-    tick = {t.get("symbol"): t for t in b.json() if isinstance(t, dict)}
-    out = {}
-    for sym, nome in (("USDTBRL", "USDT"), ("BTCBRL", "BTC"), ("ETHBRL", "ETH")):
-        t = tick.get(sym) or {}
-        if not t.get("lastPrice"):
-            continue
-        try:
-            pct = float(t.get("priceChangePercent", 0))
-        except (ValueError, TypeError):
-            pct = 0
-        out[nome] = (float(t["lastPrice"]), pct)
-    if "BTC" not in out and "ETH" not in out and "USDT" not in out:
-        raise ValueError("binance incompleta")
-    return out
-
-
-async def moedas_texto():
-    agora = time.time()
-    fresca = _MOEDAS_CACHE["texto"]
-    if fresca and agora - _MOEDAS_CACHE["ts"] < MOEDAS_TTL:
-        return fresca
-    async with httpx.AsyncClient(timeout=20) as client:
-        eur, cri = await asyncio.gather(
-            _fetch_moeda(client, "EUR"), _fetch_binance(client),
-            return_exceptions=True)
-        dol = cri.get("USDT") if isinstance(cri, dict) else None
-        if dol is None:
-            try:
-                v, p, _ = await _fetch_moeda(client, "USD")
-                dol = (v, p)
-            except Exception as e:
-                print(f"dolar: PTAX USD falhou ({type(e).__name__}: {str(e)[:120]})")
-                dol = None
-    if isinstance(eur, Exception):
-        print(f"dolar: PTAX EUR falhou ({type(eur).__name__}: {str(eur)[:120]})")
-        eur = None
-    if isinstance(cri, Exception):
-        print(f"dolar: binance falhou ({type(cri).__name__}: {str(cri)[:120]})")
-        cri = None
-    if dol is None and eur is None and cri is None:
-        if fresca:
-            return fresca + "\n\n⚠️ API instável agora — última cotação salva."
-        print("dolar: sem cache e sem API")
-        return None
-
-    def var(pct):
-        return f"{'🔺' if pct >= 0 else '🔻'} {pct:+.2f}%"
-
-    tag = ""
-    if eur and eur[2]:
-        hoje = (datetime.now(timezone.utc) - timedelta(hours=3)).strftime("%d/%m")
-        tag = f" (BCB {eur[2]}{'' if eur[2] == hoje else ' · fechado'})"
-    linhas = [f"💵 **Cotações**{tag}", ""]
-    if dol:
-        linhas.append(f"🇺🇸 Dólar: R$ {dol[0]:,.2f} {var(dol[1])}")
-    if eur:
-        linhas.append(f"🇪🇺 Euro: R$ {eur[0]:,.2f} {var(eur[1])}")
-    if cri:
-        if "BTC" in cri:
-            linhas.append(f"₿ BTC: R$ {cri['BTC'][0]:,.2f} {var(cri['BTC'][1])}")
-        if "ETH" in cri:
-            linhas.append(f"Ξ ETH: R$ {cri['ETH'][0]:,.2f} {var(cri['ETH'][1])}")
-    texto = "\n".join(linhas).replace(",", "X").replace(".", ",").replace("X", ".")
-    _MOEDAS_CACHE.update(ts=agora, texto=texto)
-    return texto
 
 
 async def cmd_dolar(update: Update, context: ContextTypes.DEFAULT_TYPE):

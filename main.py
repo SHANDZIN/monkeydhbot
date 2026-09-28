@@ -37,7 +37,7 @@ from rotina import contar_msg, rotina_loop, cmd_backup, limpeza_diaria, cmd_rest
 from utils import cmd_dolar, cmd_clima, cmd_speed, cmd_specs
 from misc.gsmarena import cmd_gsm, gsm_callback
 from misc.help import cmd_help, help_callback
-from misc.ask import cmd_pergunta
+from misc.ask import cmd_pergunta, log_ia_config
 
 warnings.filterwarnings("ignore", message="Tasks created via `Application.create_task`")
 
@@ -70,6 +70,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 async def on_startup(app):
+    log_ia_config()
     if DIAGNOSTICS is not None:
         app.bot_data["_diagnostics"] = DIAGNOSTICS
         DIAGNOSTICS.start(app.bot)

@@ -455,7 +455,7 @@ async def rotina_loop(app):
 
             if hm in ('03:00', '08:00', '14:00', '19:00') and ('dolar', dia, hm) not in enviados:
                 enviados.add(('dolar', dia, hm))
-                t = await moedas_texto()
+                t = await moedas_texto(force=True)
                 if t:
                     await postar(t)
 

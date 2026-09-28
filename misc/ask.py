@@ -25,6 +25,7 @@ import httpx
 from bs4 import BeautifulSoup
 from telegram import Update
 from telegram.ext import ContextTypes
+from diagnostics import redact
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +36,8 @@ _COOLDOWN = 10.0
 _last_by_user: dict = {}
 _inflight: set = set()
 _MAX_SEARCHES = 4
+_SEARCH_TIMEOUT = 8
+_AI_TIMEOUT = 20
 
 
 def _cooldown_ok(uid: int) -> float:
@@ -186,18 +189,109 @@ async def _ddg_links(query: str, client: httpx.AsyncClient, n: int = 3):
 # IA opcional (só se houver chave no .env; pesquisa continua grátis sem ela)
 # ---------------------------------------------------------------------------
 
+def _env_value(name):
+    return (os.getenv(name) or "").strip()
+
+
 def _ia_config():
     if (os.getenv("GROQ_API_KEY") or "").strip():
         return ("groq", (os.getenv("GROQ_API_KEY") or "").strip(),
-                os.getenv("GROQ_MODEL") or os.getenv("AI_MODEL") or "openai/gpt-oss-20b")
+                _env_value("GROQ_MODEL") or _env_value("AI_MODEL") or "openai/gpt-oss-20b")
     if (os.getenv("OPENAI_API_KEY") or "").strip():
         return ("openai", (os.getenv("OPENAI_API_KEY") or "").strip(),
-                os.getenv("OPENAI_MODEL") or os.getenv("AI_MODEL") or "gpt-4o-mini")
-    gem = (os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or "").strip()
+                _env_value("OPENAI_MODEL") or _env_value("AI_MODEL") or "gpt-4o-mini")
+    gem = _env_value("GEMINI_API_KEY") or _env_value("GOOGLE_API_KEY")
     if gem:
+        modelo = _env_value("GEMINI_MODEL") or _env_value("AI_MODEL") or "gemini-3.5-flash-lite"
         return ("gemini", gem,
-                os.getenv("GEMINI_MODEL") or os.getenv("AI_MODEL") or "gemini-3.5-flash-lite")
+                modelo.removeprefix("models/"))
     return (None, "", "")
+
+
+def log_ia_config():
+    """Configuração efetivamente carregada, sem imprimir chaves."""
+    provedor, _, modelo = _ia_config()
+    logger.info("IA /pergunta | provedor=%s | modelo=%s",
+                provedor or "nenhum (chave não carregada)", redact(_limpa(modelo)[:100]) or "-")
+
+
+_IA_PROBLEMAS = {
+    "authentication": "não autenticou a chave configurada",
+    "permission": "negou acesso à API",
+    "quota": "atingiu um limite de uso ou cota",
+    "billing": "exige ajuste de créditos ou faturamento",
+    "model": "não encontrou o modelo configurado",
+    "request": "recusou a configuração da chamada",
+    "timeout": "não respondeu dentro do prazo",
+    "network": "não pôde ser acessado por falha de conexão",
+    "service": "está temporariamente indisponível",
+    "blocked": "não liberou uma resposta para essa pergunta",
+    "tokens": "atingiu o limite de geração antes de concluir",
+    "empty": "retornou sem texto de resposta",
+    "response": "retornou uma resposta inesperada",
+}
+
+
+class IAIndisponivel(Exception):
+    """Somente metadados permitidos: nunca guarda chave, pergunta ou corpo HTTP."""
+    def __init__(self, motivo, http_status=None):
+        self.motivo = motivo
+        self.http_status = http_status
+        super().__init__(_IA_PROBLEMAS[motivo])
+
+
+def _ia_http_error(response):
+    status = response.status_code
+    api_status, reasons = "", set()
+    try:
+        error = response.json().get("error") or {}
+        api_status = error.get("status") or error.get("code") or ""
+        reasons = {item.get("reason") for item in error.get("details", [])
+                   if isinstance(item, dict)}
+        # Alguns erros da API só informam a causa no texto. Ele é usado para
+        # classificar, nunca registrado ou enviado ao Telegram.
+        message = str(error.get("message") or "").lower()
+    except (ValueError, TypeError, AttributeError):
+        message = ""
+    if status == 401 or "API_KEY_INVALID" in reasons or "api key not valid" in message:
+        reason = "authentication"
+    elif status == 403:
+        reason = "permission"
+    elif status == 404:
+        reason = "model"
+    elif status == 429:
+        reason = "quota"
+    elif status == 402 or api_status == "FAILED_PRECONDITION" and "billing" in message:
+        reason = "billing"
+    elif status in (408, 504):
+        reason = "timeout"
+    elif status >= 500:
+        reason = "service"
+    else:
+        reason = "request"
+    return IAIndisponivel(reason, status)
+
+
+def _gemini_generation_config(modelo):
+    config = {"maxOutputTokens": 2048}
+    # A tarefa só resume trechos curtos. Controla o raciocínio para que ele
+    # não consuma todo o orçamento antes de produzir a resposta visível.
+    if modelo.startswith("gemini-3") and "flash" in modelo:
+        config["thinkingConfig"] = {"thinkingLevel": "MINIMAL"}
+    elif modelo.startswith("gemini-2.5-flash"):
+        config["thinkingConfig"] = {"thinkingBudget": 0}
+    return config
+
+
+def _registrar_falha_ia(error):
+    provedor, _, modelo = _ia_config()
+    nome = {"groq": "Groq", "openai": "OpenAI", "gemini": "Gemini"}.get(provedor, "A IA")
+    description = _IA_PROBLEMAS[error.motivo]
+    logger.error(
+        "Falha IA /pergunta | provedor=%s | modelo=%s | HTTP=%s | motivo=%s | %s",
+        provedor or "-", redact(_limpa(modelo)[:100]) or "-",
+        error.http_status or "-", error.motivo, description)
+    return f"⚠️ {nome} {description}. Exibindo a pesquisa sem IA."
 
 
 async def _ia_resumir(pergunta: str, contexto: str, client: httpx.AsyncClient):
@@ -221,36 +315,56 @@ async def _ia_resumir(pergunta: str, contexto: str, client: httpx.AsyncClient):
             if provedor == "groq" and modelo.startswith("openai/gpt-oss-"):
                 payload["reasoning_effort"] = "low"
             r = await client.post(
-                url, timeout=30,
+                url, timeout=httpx.Timeout(_AI_TIMEOUT, connect=5),
                 headers={"Authorization": f"Bearer {chave}"},
                 json=payload)
             r.raise_for_status()
             txt = (((r.json() or {}).get("choices") or [{}])[0].get("message") or {}).get("content") or ""
             txt = _limpa(txt)
-            return txt or None
+            if not txt:
+                raise IAIndisponivel("empty")
+            return txt
         # gemini
         r = await client.post(
             f"https://generativelanguage.googleapis.com/v1beta/models/{quote(modelo, safe='')}"
-            ":generateContent", timeout=30, headers={"x-goog-api-key": chave},
+            ":generateContent", timeout=httpx.Timeout(_AI_TIMEOUT, connect=5),
+            headers={"x-goog-api-key": chave},
             json={"system_instruction": {"parts": [{"text": sistema}]},
                   "contents": [{"parts": [{"text": user}]}],
-                  "generationConfig": {"maxOutputTokens": 1500}})
+                  "generationConfig": _gemini_generation_config(modelo)})
         r.raise_for_status()
-        cands = (r.json() or {}).get("candidates") or []
+        data = r.json() or {}
+        if (data.get("promptFeedback") or {}).get("blockReason"):
+            raise IAIndisponivel("blocked")
+        cands = data.get("candidates") or []
+        finish = cands[0].get("finishReason") if cands else None
+        if finish in ("SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII"):
+            raise IAIndisponivel("blocked")
+        if finish == "MAX_TOKENS":
+            raise IAIndisponivel("tokens")
         parts = ((cands[0].get("content") or {}).get("parts") or []) if cands else []
         txt = _limpa(" ".join(p.get("text", "") for p in parts
                              if isinstance(p, dict) and not p.get("thought")))
-        return txt or None
-    except Exception as e:
-        logger.warning("ask: IA (%s) indisponível (%s)", provedor, type(e).__name__)
-        return None
+        if not txt:
+            raise IAIndisponivel("empty")
+        return txt
+    except IAIndisponivel:
+        raise
+    except httpx.HTTPStatusError as error:
+        raise _ia_http_error(error.response) from None
+    except httpx.TimeoutException:
+        raise IAIndisponivel("timeout") from None
+    except httpx.RequestError:
+        raise IAIndisponivel("network") from None
+    except Exception:
+        raise IAIndisponivel("response") from None
 
 
 # ---------------------------------------------------------------------------
 # Montagem da resposta
 # ---------------------------------------------------------------------------
 
-def montar_resposta(pergunta: str, wiki, instant, links, ia_texto=None) -> str:
+def montar_resposta(pergunta: str, wiki, instant, links, ia_texto=None, ia_aviso=None) -> str:
     """Monta HTML pronto p/ Telegram (testável offline)."""
     pergunta = _limpa(pergunta)[:400] or "?"
     fontes: list = []
@@ -292,6 +406,8 @@ def montar_resposta(pergunta: str, wiki, instant, links, ia_texto=None) -> str:
 
     linhas = [f"❓ <b>{escaped_limit(pergunta, 650)}</b>", "",
               escaped_limit(corpo, 2100), "", origem]
+    if ia_aviso:
+        linhas.extend(("", escaped_limit(ia_aviso, 250)))
     if fontes:
         linhas.append("")
         linhas.append("🔗 <b>Fontes:</b>")
@@ -320,13 +436,21 @@ async def pesquisar(pergunta: str):
             ("\n".join(f"{l['titulo']} ({l['url']}): {l['resumo']}"
                        for l in links if l.get("resumo"))),
         ] if p)
-        ia_texto = await _ia_resumir(pergunta, contexto, client) if contexto else None
-        return montar_resposta(pergunta, wiki, instant, links, ia_texto)
+        ia_texto, ia_aviso = None, None
+        if contexto:
+            try:
+                ia_texto = await asyncio.wait_for(
+                    _ia_resumir(pergunta, contexto, client), timeout=_AI_TIMEOUT)
+            except IAIndisponivel as error:
+                ia_aviso = _registrar_falha_ia(error)
+            except asyncio.TimeoutError:
+                ia_aviso = _registrar_falha_ia(IAIndisponivel("timeout"))
+        return montar_resposta(pergunta, wiki, instant, links, ia_texto, ia_aviso)
 
 
 async def _search_part(coro, fallback):
     try:
-        return await asyncio.wait_for(coro, timeout=16)
+        return await asyncio.wait_for(coro, timeout=_SEARCH_TIMEOUT)
     except Exception:
         return fallback
 

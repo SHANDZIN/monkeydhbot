@@ -76,6 +76,8 @@ class SearchTests(unittest.IsolatedAsyncioTestCase):
                     if provider == "gemini":
                         self.assertEqual(request.headers["x-goog-api-key"], "test-secret")
                         self.assertIn("system_instruction", body)
+                        self.assertEqual(body["generationConfig"]["thinkingConfig"],
+                                         {"thinkingLevel": "MINIMAL"})
                         return httpx.Response(200, json={"candidates": [{"content": {"parts": [
                             {"text": "interno", "thought": True}, {"text": "Resposta"}]}}]})
                     self.assertEqual(request.headers["Authorization"], "Bearer test-secret")
@@ -91,10 +93,118 @@ class SearchTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_provider_failure_falls_back_without_exposing_credentials(self):
         with patch.dict(os.environ, {"OPENAI_API_KEY": "test-secret"}, clear=True):
-            async with Client(transport=httpx.MockTransport(lambda r: httpx.Response(429))) as client:
-                with self.assertLogs(ask.logger, level="WARNING") as logs:
-                    self.assertIsNone(await ask._ia_resumir("Pergunta", "Contexto", client))
+            async with Client(transport=httpx.MockTransport(lambda r: httpx.Response(
+                    429, json={"error": {"message": "test-secret Pergunta Contexto"}}))) as client:
+                with self.assertRaises(ask.IAIndisponivel) as result:
+                    await ask._ia_resumir("Pergunta", "Contexto", client)
+                with self.assertLogs(ask.logger, level="ERROR") as logs:
+                    notice = ask._registrar_falha_ia(result.exception)
+        self.assertEqual(result.exception.motivo, "quota")
+        self.assertIn("HTTP=429", " ".join(logs.output))
         self.assertNotIn("test-secret", " ".join(logs.output))
+        self.assertNotIn("Pergunta Contexto", " ".join(logs.output))
+        self.assertIn("cota", notice)
+
+    async def test_gemini_missing_model_reports_404_instead_of_hiding_error(self):
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "test-secret"}, clear=True):
+            async with Client(transport=httpx.MockTransport(lambda r: httpx.Response(
+                    404, json={"error": {"status": "NOT_FOUND", "message": "test-secret"}}))) as client:
+                with self.assertRaises(ask.IAIndisponivel) as result:
+                    await ask._ia_resumir("Pergunta", "Contexto", client)
+        self.assertEqual(result.exception.motivo, "model")
+        self.assertEqual(result.exception.http_status, 404)
+        self.assertNotIn("test-secret", str(result.exception))
+
+    async def test_gemini_read_timeout_has_specific_diagnostic(self):
+        def respond(request):
+            raise httpx.ReadTimeout("test-secret", request=request)
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "test-secret"}, clear=True):
+            async with Client(transport=httpx.MockTransport(respond)) as client:
+                with self.assertRaises(ask.IAIndisponivel) as result:
+                    await ask._ia_resumir("Pergunta", "Contexto", client)
+        self.assertEqual(result.exception.motivo, "timeout")
+        self.assertNotIn("test-secret", str(result.exception))
+
+    async def test_gemini_empty_and_truncated_responses_are_diagnosed(self):
+        for payload, expected in (
+            ({}, "empty"),
+            ({"promptFeedback": {"blockReason": "SAFETY"}}, "blocked"),
+            ({"candidates": [{"finishReason": "MAX_TOKENS", "content": {
+                "parts": [{"text": "Resposta cortada"}]}}]}, "tokens"),
+            ({"candidates": [{"finishReason": "STOP", "content": {
+                "parts": [{"text": "interno", "thought": True}]}}]}, "empty"),
+        ):
+            with self.subTest(expected=expected), \
+                    patch.dict(os.environ, {"GEMINI_API_KEY": "test-secret"}, clear=True):
+                async with Client(transport=httpx.MockTransport(
+                        lambda r: httpx.Response(200, json=payload))) as client:
+                    with self.assertRaises(ask.IAIndisponivel) as result:
+                        await ask._ia_resumir("Pergunta", "Contexto", client)
+                self.assertEqual(result.exception.motivo, expected)
+
+    def test_http_error_categories(self):
+        for status, payload, expected in (
+            (400, {"details": [{"reason": "API_KEY_INVALID"}]}, "authentication"),
+            (401, {}, "authentication"),
+            (403, {}, "permission"),
+            (400, {"status": "FAILED_PRECONDITION", "message": "Enable billing"}, "billing"),
+            (400, {"status": "INVALID_ARGUMENT"}, "request"),
+            (503, {}, "service"),
+            (504, {}, "timeout"),
+        ):
+            with self.subTest(status=status, expected=expected):
+                self.assertEqual(ask._ia_http_error(
+                    httpx.Response(status, json={"error": payload})).motivo, expected)
+
+    def test_gemini_config_accepts_model_resource_and_blank_primary_key(self):
+        with patch.dict(os.environ, {"GEMINI_API_KEY": " ", "GOOGLE_API_KEY": "test-secret",
+                                    "GEMINI_MODEL": " models/gemini-2.5-flash "}, clear=True):
+            self.assertEqual(ask._ia_config(), ("gemini", "test-secret", "gemini-2.5-flash"))
+        self.assertEqual(ask._gemini_generation_config("gemini-2.5-flash")["thinkingConfig"],
+                         {"thinkingBudget": 0})
+        self.assertNotIn("thinkingConfig", ask._gemini_generation_config("gemini-custom"))
+
+    def test_startup_configuration_log_never_contains_credentials(self):
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "test-secret"}, clear=True), \
+                self.assertLogs(ask.logger, level="INFO") as logs:
+            ask.log_ia_config()
+        self.assertIn("provedor=gemini", " ".join(logs.output))
+        self.assertNotIn("test-secret", " ".join(logs.output))
+
+    async def test_ai_error_keeps_sources_and_explains_fallback(self):
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "test-secret"}, clear=True), \
+                patch.object(ask, "_wiki_resumo", AsyncMock(return_value={
+                    "titulo": "Cromossomo", "url": "https://pt.wikipedia.org/wiki/Cromossomo",
+                    "resumo": "Texto pesquisado"})), \
+                patch.object(ask, "_ddg_instant", AsyncMock(return_value=None)), \
+                patch.object(ask, "_ddg_links", AsyncMock(return_value=[])), \
+                patch.object(ask, "_ia_resumir", AsyncMock(
+                    side_effect=ask.IAIndisponivel("permission", 403))), \
+                self.assertLogs(ask.logger, level="ERROR") as logs:
+            result = await ask.pesquisar("pergunta")
+        self.assertIn("Texto pesquisado", result)
+        self.assertIn("https://pt.wikipedia.org/wiki/Cromossomo", result)
+        self.assertIn("Gemini negou acesso", result)
+        self.assertIn("HTTP=403", " ".join(logs.output))
+
+    async def test_ai_deadline_cancels_pending_call_and_preserves_search(self):
+        cancelled = asyncio.Event()
+        async def slow_ai(*args):
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+        with patch.object(ask, "_AI_TIMEOUT", 0.01), \
+                patch.object(ask, "_wiki_resumo", AsyncMock(return_value={
+                    "titulo": "Fonte", "url": "https://example.com", "resumo": "Texto pesquisado"})), \
+                patch.object(ask, "_ddg_instant", AsyncMock(return_value=None)), \
+                patch.object(ask, "_ddg_links", AsyncMock(return_value=[])), \
+                patch.object(ask, "_ia_resumir", side_effect=slow_ai), \
+                self.assertLogs(ask.logger, level="ERROR"):
+            result = await asyncio.wait_for(ask.pesquisar("pergunta"), 1)
+        self.assertTrue(cancelled.is_set())
+        self.assertIn("Texto pesquisado", result)
+        self.assertIn("prazo", result)
 
     def test_html_limits_and_unsafe_links(self):
         result = ask.montar_resposta("<&" * 400, None, None, [

@@ -64,6 +64,8 @@ Se houver mais de uma chave, a prioridade é Groq, OpenAI e Gemini. Os modelos p
 
 Obtenha a chave no [Groq](https://console.groq.com/keys), [OpenAI](https://platform.openai.com/api-keys) ou [Google AI Studio](https://aistudio.google.com/api-keys). Limites e cobrança dependem da conta e do provedor. Quando ativada, a IA recebe a pergunta e os trechos públicos encontrados. Se ela ficar indisponível, o bot continua mostrando os resultados da pesquisa. Reinicie o bot após configurar.
 
+Para usar Gemini, preencha `GEMINI_API_KEY=sua_chave` no `.env` da VM, sem `#` no início da linha, e use `/reiniciar`. Se houver outras chaves de IA preenchidas, a prioridade acima continua valendo. O `/logs` mostra o provedor e o modelo carregados na inicialização. Falhas de IA informam a causa na resposta e registram detalhes sem credenciais para o relatório privado.
+
 ### Cookies do YouTube
 
 Como dono, envie um arquivo `cookies.txt` no formato Netscape no privado do bot. Ele substitui os cookies anteriores e é usado apenas no YouTube. O Instagram é acessado sem login.
