@@ -49,6 +49,21 @@ PYTHONDONTWRITEBYTECODE=1
 
 `DL_WORKERS` controla quantos downloads rodam ao mesmo tempo. `BOT_TMPDIR` define a pasta temporária; o caminho acima usa memória RAM. Em servidores menores, ajuste a concorrência e a pasta conforme os recursos disponíveis.
 
+### Pesquisa com IA opcional
+
+Use `/pergunta o que é cromossomos?`. A pesquisa consulta Wikipédia e DuckDuckGo e inclui links das fontes, sem precisar de chave.
+
+Para sintetizar os resultados com IA, configure uma chave no `.env`:
+
+```dotenv
+GROQ_API_KEY=
+# Alternativas: OPENAI_API_KEY= ou GEMINI_API_KEY=
+```
+
+Se houver mais de uma chave, a prioridade é Groq, OpenAI e Gemini. Os modelos padrão são `openai/gpt-oss-20b`, `gpt-4o-mini` e `gemini-3.5-flash-lite`; altere com `GROQ_MODEL`, `OPENAI_MODEL` ou `GEMINI_MODEL`. `AI_MODEL` serve como alternativa comum.
+
+Obtenha a chave no [Groq](https://console.groq.com/keys), [OpenAI](https://platform.openai.com/api-keys) ou [Google AI Studio](https://aistudio.google.com/api-keys). Limites e cobrança dependem da conta e do provedor. Quando ativada, a IA recebe a pergunta e os trechos públicos encontrados. Se ela ficar indisponível, o bot continua mostrando os resultados da pesquisa. Reinicie o bot após configurar.
+
 ### Cookies do YouTube
 
 Como dono, envie um arquivo `cookies.txt` no formato Netscape no privado do bot. Ele substitui os cookies anteriores e é usado apenas no YouTube. O Instagram é acessado sem login.

@@ -166,7 +166,10 @@ def _extract_direct_sync(url, cookiefile=None):
         return None
 
     direct = info.get("url") or ""
-    if direct.startswith("http") and ".m3u8" not in direct:
+    # Não envia URLs de páginas/playlist como se fossem um arquivo de vídeo.
+    known_media = (info.get("ext") in ("mp4", "webm", "mov", "jpg", "jpeg", "png", "webp")
+                   or info.get("vcodec") not in (None, "none") or _looks_like_image(direct))
+    if known_media and direct.startswith("http") and ".m3u8" not in direct:
         return direct
 
     return None
@@ -243,6 +246,12 @@ async def try_fast_send(msg, url):
         except Exception:
             pass
 
+
+    # Nessas redes, o caminho completo identifica fotos e carrosséis.
+    # Evita repetir a extração de vídeo antes de tentar as imagens do post.
+    from media.social import platform
+    if platform(url) in ("instagram", "facebook", "x"):
+        return False
 
     cookiefile = None
     for p in (os.path.join(BASE, "cookies.txt"),

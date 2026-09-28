@@ -37,6 +37,7 @@ from rotina import contar_msg, rotina_loop, cmd_backup, limpeza_diaria, cmd_rest
 from utils import cmd_dolar, cmd_clima, cmd_speed, cmd_specs
 from misc.gsmarena import cmd_gsm, gsm_callback
 from misc.help import cmd_help, help_callback
+from misc.ask import cmd_pergunta
 
 warnings.filterwarnings("ignore", message="Tasks created via `Application.create_task`")
 
@@ -186,6 +187,7 @@ def main():
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CallbackQueryHandler(help_callback, pattern=r"^help_"))
     app.add_handler(CommandHandler("yt", cmd_yt, block=False))
+    app.add_handler(CommandHandler("pergunta", cmd_pergunta, block=False))
     app.add_handler(CallbackQueryHandler(gsm_callback, pattern=r"^gsm_"))
     app.add_handler(CallbackQueryHandler(youtube_button_handler))
 

@@ -261,6 +261,14 @@ def get_slide_keyboard(index, total, sid, state="main"):
     return InlineKeyboardMarkup(kb)
 
 
+async def _remove_download_panel(message):
+    try:
+        await send_with_retry(message.delete, message.chat_id, "remover painel do YouTube")
+    except Exception:
+        # Falhar na limpeza não pode repetir um envio que já deu certo.
+        logger.warning("Não foi possível remover o painel do YouTube", exc_info=True)
+
+
 async def _download_selection(update, context, query, url, mode, res, title):
     """A espera de cache/flood não pode ocupar o processador dos callbacks."""
     queued = False
@@ -280,9 +288,10 @@ async def _download_selection(update, context, query, url, mode, res, title):
             except Exception:
                 pass  # Cache inválido: baixa de novo.
             else:
+                await _remove_download_panel(query.message)
                 return
 
-        # Cada pedido tem seu próprio status; o carrossel continua navegável.
+        # Preserva o painel até confirmar que o pedido entrou na fila.
         ctok = uuid.uuid4().hex[:6]
         keyboard = InlineKeyboardMarkup([[
             InlineKeyboardButton("❌ Cancelar download", callback_data=f"ytx:{ctok}")]])
@@ -298,6 +307,7 @@ async def _download_selection(update, context, query, url, mode, res, title):
             cancel_tokens.pop(ctok, None)
             raise
         queued = True  # O worker passa a ser responsável por liberar a reserva.
+        await _remove_download_panel(query.message)
     finally:
         if not queued:
             active_downloads.discard((url, mode))

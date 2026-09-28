@@ -6,7 +6,8 @@ from utils import owner_id
 TOPICS = {
     "yt": ("Midias", (
         "<b>/yt nome ou link</b> — busca e baixa áudio/vídeo.\n\n"
-        "Link de <b>TikTok/Insta/X/FB</b> no chat baixa sozinho, sem comando.")),
+        "Link de publicação de <b>TikTok/Insta/X/FB</b> no chat baixa a mídia, sem comando.\n"
+        "Fotos públicas também são aceitas. Perfis e páginas sem mídia são ignorados.")),
     "kang": ("Stickers", (
         "<b>/kang</b> respondendo foto, vídeo, gif, sticker ou arquivo de imagem.\n\n"
         "• Pode passar emoji: <code>/kang 🔥</code>\n"
@@ -23,11 +24,15 @@ TOPICS = {
         "<b>!d modelo</b> — ficha técnica do GSMArena.\n\n"
         "Ex.: <code>!d s23 ultra</code>\n"
         "Se houver vários resultados, escolha na lista.")),
+    "pergunta": ("Pergunta", (
+        "<b>/pergunta texto</b> — pesquisa na internet e responde.\n\n"
+        "Ex.: <code>/pergunta o que é cromossomos?</code>\n"
+        "A resposta inclui fontes. Se o dono ativou a IA, ela ajuda a resumir a pesquisa.")),
 }
 
-ORDER = ("yt", "kang", "jogar", "d")
+ORDER = ("yt", "kang", "jogar", "d", "pergunta")
 
-FOOTER = "\n\n➕ <b>/dolar</b> cotações • <b>/clima cidade</b> tempo"
+FOOTER = "\n\n➕ <b>/dolar</b> cotações • <b>/clima cidade</b> tempo • <b>/pergunta</b> pesquisa"
 
 
 def _footer(uid):

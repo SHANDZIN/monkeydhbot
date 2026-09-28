@@ -17,6 +17,7 @@ import subprocess
 import threading as _th
 import concurrent.futures
 from asyncio import Queue
+from media.social import fetch_post_images, platform, post_kind, UA as _UA_EMBED
 
 logger = logging.getLogger(__name__)
 
@@ -676,23 +677,11 @@ def _first_entry(info):
     return info
 
 
-_PHOTO_POST_HINTS = (
-    "no video in this post",
-    "no video could be found",
-    "is not a video",
-)
-
-_UA_EMBED = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
-             '(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36')
-
-
-def _is_photo_post_err(msg) -> bool:
-    low = (msg or "").lower()
-    return any(h in low for h in _PHOTO_POST_HINTS)
-
-
 def _entry_has_video(entry) -> bool:
     try:
+        if ((entry or {}).get('ext') in ('mp4', 'webm', 'mov', 'mkv')
+                and ((entry or {}).get('url') or '').startswith('http')):
+            return True
         if ((entry or {}).get('vcodec') not in (None, 'none')
                 and ((entry or {}).get('url') or '').startswith('http')):
             return True
@@ -742,7 +731,7 @@ def _largest_thumb_url(entry):
 
 
 def _collect_photo_urls(info, limit=10):
-    """URLs das fotos de um post/carrossel sem vídeo (maior thumb de cada item)."""
+    """Aceita arquivos de imagem; thumbnails isoladas não comprovam uma foto."""
     urls = []
     try:
         entries = (info or {}).get('entries')
@@ -750,7 +739,12 @@ def _collect_photo_urls(info, limit=10):
         for e in items:
             if _entry_has_video(e):
                 continue
-            u = _largest_thumb_url(e)
+            direct = e.get('url') or ''
+            image_ext = e.get('ext') in ('jpg', 'jpeg', 'png', 'webp')
+            image_path = urlparse(direct).path.lower().endswith(('.jpg', '.jpeg', '.png', '.webp'))
+            u = direct if direct.startswith(('http://', 'https://')) and (image_ext or image_path) else None
+            if not u and image_ext:
+                u = _largest_thumb_url(e)
             if u and u not in urls:
                 urls.append(u)
             if len(urls) >= limit:
@@ -760,138 +754,8 @@ def _collect_photo_urls(info, limit=10):
     return urls
 
 
-def _site_cookies(*domains):
-    """Cookies do cookies.txt filtrados por domínio, p/ requests HTTP autenticados."""
-    d = {}
-    try:
-        jar = http.cookiejar.MozillaCookieJar(find_cookies())
-        jar.load(ignore_discard=True, ignore_expires=True)
-        for c in jar:
-            dom = (c.domain or '').lstrip('.').lower()
-            if any(dom == x or dom.endswith('.' + x) for x in domains):
-                d[c.name] = c.value
-    except Exception:
-        pass
-    return d
-
-
-def _parse_images_from_html(page, limit=10):
-    """og:image/twitter:image + display_url embutido (embed do Instagram)."""
-    urls = []
-    try:
-        pats = (
-            r'<meta[^>]+(?:property|name)=["\'](?:og:image|twitter:image)(?::src)?["\'][^>]+content=["\']([^"\']+)["\']',
-            r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+(?:property|name)=["\'](?:og:image|twitter:image)(?::src)?["\']',
-        )
-        for pat in pats:
-            for m in re.finditer(pat, page or '', re.IGNORECASE):
-                u = html.unescape(m.group(1)).replace('\\/', '/').replace('\\u0026', '&')
-                if u.startswith('http') and u not in urls:
-                    urls.append(u)
-
-
-        for m in re.finditer(r'display_url\\*"\s*:\s*\\*"((?:[^"\\]|\\.)+)', page or ''):
-            u = html.unescape(m.group(1)).replace('\\/', '/').replace('\\u0026', '&')
-            if (u.startswith('http') and u not in urls
-                    and ('scontent' in u or 'fbcdn' in u)):
-                urls.append(u)
-    except Exception:
-        pass
-    return urls[:limit]
-
-
-async def _get_page(url, cookies=None, referer=None, timeout=12):
-    try:
-        async with httpx.AsyncClient(
-                timeout=timeout, follow_redirects=True,
-                headers={'User-Agent': _UA_EMBED,
-                         'Accept-Language': 'pt-BR,pt;q=0.9,en;q=0.8',
-                         'Referer': referer or 'https://www.google.com/'},
-                cookies=cookies or {}) as client:
-            r = await client.get(url)
-            if r.status_code != 200:
-                return ""
-            return r.text
-    except Exception as e:
-        print(f"⚠️ fallback foto: GET falhou {url[:60]}: {str(e)[:100]}")
-        return ""
-
-
-async def _insta_post_images(url, limit=10):
-    m = re.search(r'instagram\.com/(?:p|reel|reels|tv)/([A-Za-z0-9_-]+)', url or '')
-    code = m.group(1) if m else None
-
-    cookies = {}
-    urls = []
-    if code:
-
-        page = await _get_page(f'https://www.instagram.com/p/{code}/embed/',
-                               cookies=cookies, referer='https://www.instagram.com/')
-        urls = _parse_images_from_html(page, limit)
-    if not urls:
-        page = await _get_page(url, cookies=cookies, referer='https://www.instagram.com/')
-        urls = _parse_images_from_html(page, limit)
-
-    cdn = [u for u in urls if 'scontent' in u or 'fbcdn' in u]
-    return (cdn or urls)[:limit]
-
-
-async def _x_post_images(url, limit=10):
-    m = re.search(r'(?:twitter|x)\.com/\w+/status/(\d+)', url or '')
-    tid = m.group(1) if m else None
-    if tid:
-        for api in ('https://api.fxtwitter.com', 'https://api.fixupx.com',
-                    'https://api.vxtwitter.com'):
-            try:
-                async with httpx.AsyncClient(timeout=10, follow_redirects=True,
-                                             headers={'User-Agent': _UA_EMBED}) as client:
-                    r = await client.get(f'{api}/i/status/{tid}')
-                    if r.status_code != 200:
-                        continue
-                    js = r.json()
-            except Exception:
-                continue
-            try:
-                tw = (js.get('tweet') or js) if isinstance(js, dict) else {}
-                photos = (tw.get('media') or {}).get('photos') or []
-                urls = [p.get('url') for p in photos
-                        if isinstance(p, dict) and (p.get('url') or '').startswith('http')]
-                if urls:
-                    return urls[:limit]
-            except Exception:
-                pass
-    page = await _get_page(url, referer='https://x.com/')
-    urls = _parse_images_from_html(page, limit)
-
-
-    junk = ('profile_images', 'abs.twimg.com', 'twitter-icons', 'default_profile')
-    return [u for u in urls if not any(j in u for j in junk)][:limit]
-
-
-async def _og_images(url, limit=10):
-    page = await _get_page(url)
-    return _parse_images_from_html(page, limit)
-
-
-async def fetch_post_images(url, limit=10):
-    """Fallback HTTP p/ posts de FOTO (yt-dlp não entrega foto no insta/X)."""
-    try:
-        host = (urlparse(url).hostname or '').lower()
-    except Exception:
-        host = ''
-    try:
-        if host == 'instagram.com' or host.endswith('.instagram.com'):
-            return await _insta_post_images(url, limit)
-        if host in ('x.com', 'twitter.com') or host.endswith(('.x.com', '.twitter.com')):
-            return await _x_post_images(url, limit)
-        return await _og_images(url, limit)
-    except Exception as e:
-        print(f"⚠️ fallback foto falhou: {str(e)[:120]}")
-        return []
-
-
 async def _send_post_photos(context, chat_id, status_msg, title, url, urls, stop_action):
-    """Baixa as fotos (thumbs do yt-dlp ou fallback HTTP) e envia foto/álbum."""
+    """Baixa e valida fotos, convertendo formatos para JPEG antes do Telegram."""
     from telegram import InputFile, InputMediaPhoto
     from contextlib import ExitStack
 
@@ -899,8 +763,8 @@ async def _send_post_photos(context, chat_id, status_msg, title, url, urls, stop
         urls = await fetch_post_images(url)
     if not urls:
         await edit_status(status_msg,
-            "❌ Esse post parece ser só foto(s) e não consegui extrair as imagens.\n"
-            "Posts privados/restritos não são suportados; o Instagram é acessado sem login.")
+            "❌ Não encontrei fotos ou vídeos públicos acessíveis nesse link.\n"
+            "O post pode não ter mídia ou estar restrito/indisponível.")
         stop_action()
         return
 
@@ -909,34 +773,20 @@ async def _send_post_photos(context, chat_id, status_msg, title, url, urls, stop
         try:
             async with httpx.AsyncClient(timeout=25, follow_redirects=True,
                                          headers={'User-Agent': _UA_EMBED,
-                                                  'Referer': 'https://www.instagram.com/'}) as client:
+                                                  'Referer': f'https://{urlparse(url).hostname}/'}) as client:
                 for i, u in enumerate(urls[:10]):
                     try:
-                        r = await client.get(u, timeout=25)
-                        r.raise_for_status()
-                        blob = r.content
+                        blob = bytearray()
+                        async with client.stream("GET", u, timeout=25) as r:
+                            r.raise_for_status()
+                            async for chunk in r.aiter_bytes():
+                                blob.extend(chunk)
+                                if len(blob) > 10 * 1024 * 1024:
+                                    break
                         if not blob or len(blob) > 10 * 1024 * 1024:
                             continue
-                        low = u.lower().split('?')[0]
-                        ctype = r.headers.get('content-type', '')
-                        ext = '.jpg'
-                        if low.endswith('.png') or 'image/png' in ctype:
-                            ext = '.png'
-                        elif low.endswith('.webp') or 'image/webp' in ctype:
-                            ext = '.webp'
-                        p = os.path.join(tmpdir, f'foto{i}{ext}')
-                        with open(p, 'wb') as f:
-                            f.write(blob)
-                        try:
-                            from PIL import Image
-                            with Image.open(p) as im:
-                                im.verify()
-                        except Exception:
-                            try:
-                                os.unlink(p)
-                            except Exception:
-                                pass
-                            continue
+                        p = os.path.join(tmpdir, f'foto{i}.jpg')
+                        await asyncio.to_thread(_save_telegram_photo, blob, p)
                         paths.append(p)
                     except Exception as e:
                         print(f"⚠️ foto {i} falhou: {str(e)[:100]}")
@@ -964,7 +814,7 @@ async def _send_post_photos(context, chat_id, status_msg, title, url, urls, stop
                 print(f"📤 foto enviada: {os.path.getsize(paths[0])/(1024*1024):.2f}MB")
                 try:
                     from media.fastpath import set_cached
-                    if getattr(m, 'photo', None):
+                    if getattr(m, 'photo', None) and len(paths) == len(urls):
                         set_cached(url, m.photo[-1].file_id, 'photo')
                 except Exception:
                     pass
@@ -984,19 +834,40 @@ async def _send_post_photos(context, chat_id, status_msg, title, url, urls, stop
                 try:
                     from media.fastpath import set_cached
                     ids = [m.photo[-1].file_id for m in ms if getattr(m, 'photo', None)]
-                    if len(ids) == len(paths):
+                    if len(ids) == len(paths) == len(urls):
                         set_cached(url, ids, 'photo_album')
                 except Exception:
                     pass
-            try:
-                await status_msg.delete()
-            except Exception:
-                pass
+            if len(paths) < len(urls):
+                await edit_status(status_msg, f"📸 Enviei {len(paths)} de {len(urls)} fotos. "
+                                  "Algumas imagens não puderam ser baixadas.")
+            else:
+                try:
+                    await status_msg.delete()
+                except Exception:
+                    pass
         except Exception as e:
             logger.exception("Falha no envio das fotos | chat=%s", chat_id)
             await edit_status(status_msg, f"❌ Erro no envio das fotos: {md_esc(str(e)[:300])}")
         finally:
             stop_action()
+
+
+def _save_telegram_photo(blob, path):
+    import io
+    from PIL import Image, ImageOps
+    with Image.open(io.BytesIO(blob)) as source:
+        if source.width * source.height > 40_000_000:
+            raise ValueError("Imagem grande demais")
+        image = ImageOps.exif_transpose(source).convert("RGB")
+        image.thumbnail((4096, 4096))
+        if max(image.size) > min(image.size) * 20:
+            raise ValueError("Proporção de imagem não suportada")
+        for quality in (90, 80, 65):
+            image.save(path, "JPEG", quality=quality)
+            if os.path.getsize(path) <= 10 * 1024 * 1024:
+                return
+        raise ValueError("Foto excede o limite de envio")
 
 
 def _fmt_mb(f):
@@ -1249,7 +1120,7 @@ async def _process_download(update, context, url, status_msg, mode, resolution,
                     await asyncio.sleep(2)
 
             if not info:
-                if _is_photo_post_err(last_err):
+                if platform(url) in ('instagram', 'facebook', 'x') and post_kind(url):
 
                     await _send_post_photos(
                         context, chat_id, status_msg, title_hint, url, None,
@@ -1262,6 +1133,11 @@ async def _process_download(update, context, url, status_msg, mode, resolution,
 
 
             photo_urls = _collect_photo_urls(info)
+            if (not photo_urls and not _info_has_video(info)
+                    and platform(url) in ('instagram', 'facebook', 'x') and post_kind(url)):
+                await _send_post_photos(
+                    context, chat_id, status_msg, title_hint, url, None, stop_action)
+                return
             if photo_urls and not _info_has_video(info):
                 try:
                     _ptitle = txt(info.get("title")) if isinstance(info, dict) else ""

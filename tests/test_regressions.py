@@ -32,7 +32,7 @@ import lobby
 
 def query_update(data, uid=1):
     query = NS(data=data, from_user=NS(id=uid, first_name="Teste"),
-               message=NS(chat=NS(id=10), chat_id=10, message_id=20),
+               message=NS(chat=NS(id=10), chat_id=10, message_id=20, delete=AsyncMock()),
                answer=AsyncMock(), edit_message_text=AsyncMock())
     return NS(callback_query=query, effective_chat=NS(id=10)), query
 
@@ -115,6 +115,7 @@ class DownloadRetryTests(unittest.IsolatedAsyncioTestCase):
                 "cookiefile": "/fake/cookies.txt", **(extra or {})}), \
                 patch.object(dl, "_extract_info_async", extract), \
                 patch.object(dl, "pode_usar_cookies", return_value=False), \
+                patch.object(dl, "fetch_post_images", AsyncMock(return_value=[])), \
                 patch.object(dl.asyncio, "sleep", AsyncMock()), \
                 patch.object(dl, "edit_status", AsyncMock()):
             await dl._process_download(NS(effective_chat=NS(id=1)), NS(),
@@ -427,7 +428,8 @@ class YouTubeCallbackTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(youtube, "cancel_tokens", {}):
             await youtube.youtube_button_handler(update, context)
             await asyncio.gather(*self.tasks)
-            send.assert_awaited_once()
+            self.assertEqual(send.await_count, 2)
+            self.assertEqual(send.call_args.args[2], "remover painel do YouTube")
             self.assertTrue(queue.empty())
 
     async def test_waiting_for_cache_send_releases_callbacks_and_rejects_duplicate(self):
@@ -477,6 +479,7 @@ class YouTubeCallbackTests(unittest.IsolatedAsyncioTestCase):
         query.edit_message_text.assert_not_awaited()
         status.edit_text.assert_not_awaited()
         self.assertIn("reply_markup", query.message.reply_text.call_args.kwargs)
+        query.message.delete.assert_awaited_once()
 
     async def test_failed_status_releases_download_reservation(self):
         update, query = query_update("dl_a:0:test")
@@ -488,6 +491,7 @@ class YouTubeCallbackTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(RuntimeError, "cannot send"):
                 await youtube._download_selection(update, NS(), query, url, "audio", "720", "Test")
         self.assertFalse(active)
+        query.message.delete.assert_not_awaited()
 
     async def test_cancelled_cache_send_releases_download_reservation(self):
         entered = asyncio.Event()
@@ -520,6 +524,21 @@ class YouTubeCallbackTests(unittest.IsolatedAsyncioTestCase):
                 await youtube._download_selection(update, NS(), query, url, "audio", "720", "Test")
         self.assertFalse(active)
         self.assertFalse(tokens)
+        query.message.delete.assert_not_awaited()
+
+    async def test_panel_failure_does_not_repeat_cached_media(self):
+        update, query = query_update("dl_a:0:test")
+        query.message.reply_audio = AsyncMock()
+        query.message.delete.side_effect = RuntimeError("already deleted")
+        queue = asyncio.Queue()
+        with patch.object(youtube, "get_cached_kind", return_value="cached"), \
+                patch.object(youtube, "download_queue", queue), \
+                patch.object(youtube, "active_downloads", set()), \
+                self.assertLogs(youtube.logger, level="WARNING"):
+            await youtube._download_selection(update, NS(), query, "https://youtu.be/test",
+                                              "audio", "720", "Test")
+        query.message.reply_audio.assert_awaited_once()
+        self.assertTrue(queue.empty())
 
 
 class SendPacingTests(unittest.IsolatedAsyncioTestCase):
@@ -580,8 +599,9 @@ class HandlerTests(unittest.TestCase):
                 patch.object(Application, "run_polling", lambda app, **kw: captured.append(app)):
             main.main()
         handlers = {h.callback.__name__: h for h in captured[0].handlers[0]}
-        for name in ("cmd_yt", "cmd_kang", "cmd_gsm", "cmd_speed", "auto_dl", "cmd_dolar", "cmd_clima", "cmd_logs"):
+        for name in ("cmd_yt", "cmd_kang", "cmd_gsm", "cmd_speed", "auto_dl", "cmd_dolar", "cmd_clima", "cmd_logs", "cmd_pergunta"):
             self.assertFalse(handlers[name].block, name)
+        self.assertEqual(handlers["cmd_pergunta"].commands, frozenset(("pergunta",)))
         self.assertTrue(handlers["callback_damas"].block)
         self.assertTrue(handlers["callback_velha"].block)
 
