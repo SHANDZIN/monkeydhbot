@@ -91,6 +91,98 @@ class SearchTests(unittest.IsolatedAsyncioTestCase):
                         result = await ask._ia_resumir("Pergunta", "Contexto", client)
                 self.assertEqual(result, "Resposta")
 
+    def test_opencode_priority_default_model_and_blank_key(self):
+        env = {"OPENCODE_API_KEY": " test-secret ", "OPENAI_API_KEY": "other-secret",
+               "GROQ_API_KEY": "groq-secret", "AI_MODEL": "old-model"}
+        with patch.dict(os.environ, env, clear=True):
+            self.assertEqual(ask._ia_config(),
+                             ("opencode", "test-secret", "muse-spark-1.3-contributor-free"))
+            with patch.dict(os.environ, {"OPENCODE_MODEL": " muse-spark-1.3 "}):
+                self.assertEqual(ask._ia_config()[2], "muse-spark-1.3")
+            with self.assertLogs(ask.logger, level="INFO") as logs:
+                ask.log_ia_config()
+            self.assertIn("provedor=opencode", " ".join(logs.output))
+            self.assertNotIn("test-secret", " ".join(logs.output))
+            with patch.dict(os.environ, {"OPENCODE_API_KEY": " "}):
+                self.assertEqual(ask._ia_config()[0], "groq")
+
+    async def test_opencode_uses_responses_api_and_only_returns_assistant_text(self):
+        def respond(request):
+            self.assertEqual(str(request.url), "https://opencode.ai/zen/v1/responses")
+            self.assertEqual(request.headers["Authorization"], "Bearer test-secret")
+            body = json.loads(request.content)
+            self.assertEqual(body["model"], "muse-spark-1.3-contributor-free")
+            self.assertIn("Pergunta", body["input"])
+            self.assertIn("Contexto", body["input"])
+            self.assertIn("português", body["instructions"])
+            self.assertEqual(body["max_output_tokens"], 2048)
+            self.assertEqual(body["reasoning"], {"effort": "minimal"})
+            self.assertFalse(body["stream"])
+            self.assertFalse(body["store"])
+            return httpx.Response(200, json={"status": "completed", "output": [
+                {"type": "reasoning", "summary": [{"type": "summary_text", "text": "interno"}]},
+                {"type": "message", "role": "user", "content": [
+                    {"type": "output_text", "text": "entrada"}]},
+                {"type": "message", "role": "assistant", "status": "completed", "content": [
+                    {"type": "output_text", "text": "Resposta"},
+                    {"type": "output_text", "text": "pesquisada"}]},
+            ]})
+        with patch.dict(os.environ, {"OPENCODE_API_KEY": "test-secret"}, clear=True):
+            async with Client(transport=httpx.MockTransport(respond)) as client:
+                result = await ask._ia_resumir("Pergunta", "Contexto", client)
+        self.assertEqual(result, "Resposta pesquisada")
+
+    async def test_opencode_rejects_empty_incomplete_refused_and_invalid_responses(self):
+        cases = (
+            ({"status": "completed", "output": []}, "empty"),
+            ({"status": "completed", "output": [{"type": "reasoning"}]}, "empty"),
+            ({"status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}},
+             "tokens"),
+            ({"status": "incomplete", "incomplete_details": {"reason": "content_filter"}},
+             "blocked"),
+            ({"status": "failed", "error": {"message": "test-secret"}}, "response"),
+            ({"status": "in_progress"}, "response"),
+            ([], "response"),
+            ({"status": "completed", "output": [{"type": "message", "role": "assistant",
+                "content": [{"type": "refusal", "refusal": "test-secret"}]}]}, "blocked"),
+        )
+        for payload, expected in cases:
+            with self.subTest(payload=payload), \
+                    patch.dict(os.environ, {"OPENCODE_API_KEY": "test-secret"}, clear=True):
+                async with Client(transport=httpx.MockTransport(
+                        lambda r: httpx.Response(200, json=payload))) as client:
+                    with self.assertRaises(ask.IAIndisponivel) as result:
+                        await ask._ia_resumir("Pergunta", "Contexto", client)
+                self.assertEqual(result.exception.motivo, expected)
+                self.assertNotIn("test-secret", str(result.exception))
+
+    async def test_opencode_http_failures_preserve_search_without_switching_provider(self):
+        for status, expected in ((401, "authentication"), (402, "billing"),
+                                 (429, "quota"), (503, "service")):
+            requests = []
+            def respond(request):
+                requests.append(request)
+                return httpx.Response(status, json={"error": {"message": "test-secret"}})
+            with self.subTest(status=status), \
+                    patch.dict(os.environ, {"OPENCODE_API_KEY": "test-secret",
+                                            "OPENAI_API_KEY": "other-secret"}, clear=True), \
+                    patch.object(ask.httpx, "AsyncClient", side_effect=lambda **kwargs:
+                                 Client(transport=httpx.MockTransport(respond), **kwargs)), \
+                    patch.object(ask, "_wiki_resumo", AsyncMock(return_value={
+                        "titulo": "Fonte", "url": "https://example.com",
+                        "resumo": "Texto pesquisado"})), \
+                    patch.object(ask, "_ddg_instant", AsyncMock(return_value=None)), \
+                    patch.object(ask, "_ddg_links", AsyncMock(return_value=[])), \
+                    self.assertLogs(ask.logger, level="ERROR") as logs:
+                result = await ask.pesquisar("Pergunta")
+            self.assertEqual(len(requests), 1)
+            self.assertEqual(requests[0].url.host, "opencode.ai")
+            self.assertIn("Texto pesquisado", result)
+            self.assertIn("https://example.com", result)
+            self.assertIn("OpenCode", result)
+            self.assertIn(f"motivo={expected}", " ".join(logs.output))
+            self.assertNotIn("test-secret", " ".join(logs.output) + result)
+
     async def test_provider_failure_falls_back_without_exposing_credentials(self):
         with patch.dict(os.environ, {"OPENAI_API_KEY": "test-secret"}, clear=True):
             async with Client(transport=httpx.MockTransport(lambda r: httpx.Response(
@@ -104,6 +196,53 @@ class SearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("test-secret", " ".join(logs.output))
         self.assertNotIn("Pergunta Contexto", " ".join(logs.output))
         self.assertIn("cota", notice)
+
+    async def test_openai_429_distinguishes_account_limits_and_temporary_rate_limits(self):
+        cases = (
+            ("credit_balance_exhausted", "insufficient_quota", "credits", "adicione saldo"),
+            ("project_spend_limit_exceeded", "insufficient_quota", "project_limit", "projeto"),
+            ("organization_spend_limit_exceeded", "insufficient_quota", "organization_limit", "gastos"),
+            ("organization_usage_limit_exceeded", "insufficient_quota", "usage_limit", "cota de uso"),
+            ("insufficient_quota", "insufficient_quota", "api_quota", "créditos e limites"),
+            ("rate_limit_exceeded", "requests", "rate_limit", "aguarde"),
+            ("slow_down", "rate_limit_error", "rate_limit", "aguarde"),
+            (None, "insufficient_quota", "api_quota", "créditos e limites"),
+            (None, "rate_limit_error", "rate_limit", "aguarde"),
+        )
+        for code, error_type, reason, expected_notice in cases:
+            with self.subTest(code=code, error_type=error_type), \
+                    patch.dict(os.environ, {"OPENAI_API_KEY": "test-secret"}, clear=True):
+                async with Client(transport=httpx.MockTransport(lambda r: httpx.Response(
+                        429, json={"error": {"code": code, "type": error_type,
+                                             "message": "test-secret Pergunta Contexto"}}))) as client:
+                    with self.assertRaises(ask.IAIndisponivel) as result:
+                        await ask._ia_resumir("Pergunta", "Contexto", client)
+                error = result.exception
+                self.assertEqual(error.motivo, reason)
+                self.assertEqual(error.http_status, 429)
+                with self.assertLogs(ask.logger, level="ERROR") as logs:
+                    notice = ask._registrar_falha_ia(error)
+                self.assertIn(expected_notice, notice)
+                self.assertIn(f"codigo={code or error_type}", " ".join(logs.output))
+                self.assertNotIn("test-secret", " ".join(logs.output))
+                self.assertNotIn("Pergunta Contexto", " ".join(logs.output))
+                self.assertLessEqual(len(notice), 250)
+
+    def test_unknown_or_malformed_error_metadata_is_not_logged(self):
+        for payload in (
+            {"code": "test-secret", "type": "Pergunta Contexto"},
+            {"code": ["test-secret"], "type": {"secret": "test-secret"}},
+            {"code": None, "type": None},
+            ["test-secret"],
+        ):
+            with self.subTest(payload=payload):
+                error = ask._ia_http_error(httpx.Response(429, json={"error": payload}))
+                self.assertEqual(error.motivo, "quota")
+                self.assertIsNone(error.api_code)
+                with self.assertLogs(ask.logger, level="ERROR") as logs:
+                    ask._registrar_falha_ia(error)
+                self.assertNotIn("test-secret", " ".join(logs.output))
+                self.assertNotIn("Pergunta Contexto", " ".join(logs.output))
 
     async def test_gemini_missing_model_reports_404_instead_of_hiding_error(self):
         with patch.dict(os.environ, {"GEMINI_API_KEY": "test-secret"}, clear=True):

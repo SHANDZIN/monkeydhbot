@@ -194,6 +194,11 @@ def _env_value(name):
 
 
 def _ia_config():
+    if chave := _env_value("OPENCODE_API_KEY"):
+        # Não herda AI_MODEL: uma configuração antiga de outro provedor
+        # não deve substituir o modelo gratuito escolhido para o OpenCode.
+        return ("opencode", chave,
+                _env_value("OPENCODE_MODEL") or "muse-spark-1.3-contributor-free")
     if (os.getenv("GROQ_API_KEY") or "").strip():
         return ("groq", (os.getenv("GROQ_API_KEY") or "").strip(),
                 _env_value("GROQ_MODEL") or _env_value("AI_MODEL") or "openai/gpt-oss-20b")
@@ -220,6 +225,12 @@ _IA_PROBLEMAS = {
     "permission": "negou acesso à API",
     "quota": "atingiu um limite de uso ou cota",
     "billing": "exige ajuste de créditos ou faturamento",
+    "credits": "está sem créditos disponíveis na API; adicione saldo no painel do provedor",
+    "api_quota": "não tem cota disponível; confira os créditos e limites no painel da API",
+    "rate_limit": "atingiu um limite temporário de requisições; aguarde antes de tentar novamente",
+    "project_limit": "atingiu o limite de gastos do projeto; confira o limite no painel da API",
+    "organization_limit": "atingiu o limite de gastos da organização; confira o limite no painel da API",
+    "usage_limit": "atingiu a cota de uso da organização; confira a disponibilidade no painel da API",
     "model": "não encontrou o modelo configurado",
     "request": "recusou a configuração da chamada",
     "timeout": "não respondeu dentro do prazo",
@@ -231,20 +242,41 @@ _IA_PROBLEMAS = {
     "response": "retornou uma resposta inesperada",
 }
 
+# Só códigos conhecidos entram nos relatórios. A resposta bruta pode conter
+# dados da pergunta ou credenciais e nunca deve ser registrada.
+_IA_CODIGOS = {
+    "credit_balance_exhausted": "credits",
+    "insufficient_quota": "api_quota",
+    "rate_limit_exceeded": "rate_limit",
+    "rate_limit_error": "rate_limit",
+    "slow_down": "rate_limit",
+    "project_spend_limit_exceeded": "project_limit",
+    "organization_spend_limit_exceeded": "organization_limit",
+    "organization_usage_limit_exceeded": "usage_limit",
+}
+
 
 class IAIndisponivel(Exception):
     """Somente metadados permitidos: nunca guarda chave, pergunta ou corpo HTTP."""
-    def __init__(self, motivo, http_status=None):
+    def __init__(self, motivo, http_status=None, api_code=None):
         self.motivo = motivo
         self.http_status = http_status
+        self.api_code = api_code if isinstance(api_code, str) and api_code in _IA_CODIGOS else None
         super().__init__(_IA_PROBLEMAS[motivo])
 
 
 def _ia_http_error(response):
     status = response.status_code
     api_status, reasons = "", set()
+    api_code = None
     try:
         error = response.json().get("error") or {}
+        # O código específico tem prioridade sobre o tipo genérico
+        # insufficient_quota retornado para várias falhas de faturamento.
+        for value in (error.get("code"), error.get("type")):
+            if isinstance(value, str) and value in _IA_CODIGOS:
+                api_code = value
+                break
         api_status = error.get("status") or error.get("code") or ""
         reasons = {item.get("reason") for item in error.get("details", [])
                    if isinstance(item, dict)}
@@ -260,7 +292,7 @@ def _ia_http_error(response):
     elif status == 404:
         reason = "model"
     elif status == 429:
-        reason = "quota"
+        reason = _IA_CODIGOS.get(api_code, "quota")
     elif status == 402 or api_status == "FAILED_PRECONDITION" and "billing" in message:
         reason = "billing"
     elif status in (408, 504):
@@ -269,7 +301,7 @@ def _ia_http_error(response):
         reason = "service"
     else:
         reason = "request"
-    return IAIndisponivel(reason, status)
+    return IAIndisponivel(reason, status, api_code)
 
 
 def _gemini_generation_config(modelo):
@@ -285,13 +317,41 @@ def _gemini_generation_config(modelo):
 
 def _registrar_falha_ia(error):
     provedor, _, modelo = _ia_config()
-    nome = {"groq": "Groq", "openai": "OpenAI", "gemini": "Gemini"}.get(provedor, "A IA")
+    nome = {"opencode": "OpenCode", "groq": "Groq",
+            "openai": "OpenAI", "gemini": "Gemini"}.get(provedor, "A IA")
     description = _IA_PROBLEMAS[error.motivo]
     logger.error(
-        "Falha IA /pergunta | provedor=%s | modelo=%s | HTTP=%s | motivo=%s | %s",
+        "Falha IA /pergunta | provedor=%s | modelo=%s | HTTP=%s | motivo=%s | codigo=%s | %s",
         provedor or "-", redact(_limpa(modelo)[:100]) or "-",
-        error.http_status or "-", error.motivo, description)
+        error.http_status or "-", error.motivo, error.api_code or "-", description)
     return f"⚠️ {nome} {description}. Exibindo a pesquisa sem IA."
+
+
+def _responses_text(data):
+    """Extrai somente texto final do assistente, nunca itens de raciocínio."""
+    if data.get("status") == "incomplete":
+        reason = (data.get("incomplete_details") or {}).get("reason")
+        raise IAIndisponivel({"max_output_tokens": "tokens",
+                             "content_filter": "blocked"}.get(reason, "response"))
+    if data.get("error") or data.get("status") != "completed":
+        raise IAIndisponivel("response")
+    textos = []
+    for item in data.get("output") or []:
+        if not isinstance(item, dict) or item.get("type") != "message" or item.get("role") != "assistant":
+            continue
+        if item.get("status") not in (None, "completed"):
+            raise IAIndisponivel("response")
+        for part in item.get("content") or []:
+            if not isinstance(part, dict):
+                continue
+            if part.get("type") == "refusal":
+                raise IAIndisponivel("blocked")
+            if part.get("type") == "output_text" and isinstance(part.get("text"), str):
+                textos.append(part["text"])
+    texto = _limpa(" ".join(textos))
+    if not texto:
+        raise IAIndisponivel("empty")
+    return texto
 
 
 async def _ia_resumir(pergunta: str, contexto: str, client: httpx.AsyncClient):
@@ -306,6 +366,18 @@ async def _ia_resumir(pergunta: str, contexto: str, client: httpx.AsyncClient):
                "Responda em texto simples, sem HTML nem Markdown. Não invente fontes ou links.")
     user = f"Pergunta: {pergunta}\n\nContexto da pesquisa:\n{contexto[:4000]}"
     try:
+        if provedor == "opencode":
+            payload = {"model": modelo, "instructions": sistema, "input": user,
+                       "max_output_tokens": 2048, "stream": False, "store": False}
+            if modelo.startswith("muse-spark-"):
+                payload["reasoning"] = {"effort": "minimal"}
+            r = await client.post(
+                "https://opencode.ai/zen/v1/responses",
+                timeout=httpx.Timeout(_AI_TIMEOUT, connect=5),
+                headers={"Authorization": f"Bearer {chave}"},
+                json=payload)
+            r.raise_for_status()
+            return _responses_text(r.json())
         if provedor in ("groq", "openai"):
             url = ("https://api.groq.com/openai/v1/chat/completions" if provedor == "groq"
                    else "https://api.openai.com/v1/chat/completions")

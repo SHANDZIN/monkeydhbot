@@ -56,15 +56,18 @@ Use `/pergunta o que é cromossomos?`. A pesquisa consulta Wikipédia e DuckDuck
 Para sintetizar os resultados com IA, configure uma chave no `.env`:
 
 ```dotenv
-GROQ_API_KEY=
-# Alternativas: OPENAI_API_KEY= ou GEMINI_API_KEY=
+OPENCODE_API_KEY=sua_chave_do_opencode
+OPENCODE_MODEL=muse-spark-1.3-contributor-free
+# Alternativas: GROQ_API_KEY=, OPENAI_API_KEY= ou GEMINI_API_KEY=
 ```
 
-Se houver mais de uma chave, a prioridade é Groq, OpenAI e Gemini. Os modelos padrão são `openai/gpt-oss-20b`, `gpt-4o-mini` e `gemini-3.5-flash-lite`; altere com `GROQ_MODEL`, `OPENAI_MODEL` ou `GEMINI_MODEL`. `AI_MODEL` serve como alternativa comum.
+Se houver mais de uma chave, a prioridade é OpenCode, Groq, OpenAI e Gemini. No OpenCode, o padrão é `muse-spark-1.3-contributor-free`; `OPENCODE_MODEL` aceita modelos do Zen que usam o endpoint `/responses`. Os demais provedores usam `openai/gpt-oss-20b`, `gpt-4o-mini` e `gemini-3.5-flash-lite`; altere com `GROQ_MODEL`, `OPENAI_MODEL` ou `GEMINI_MODEL`. `AI_MODEL` serve como alternativa para esses três provedores, mas não altera o modelo do OpenCode.
 
-Obtenha a chave no [Groq](https://console.groq.com/keys), [OpenAI](https://platform.openai.com/api-keys) ou [Google AI Studio](https://aistudio.google.com/api-keys). Limites e cobrança dependem da conta e do provedor. Quando ativada, a IA recebe a pergunta e os trechos públicos encontrados. Se ela ficar indisponível, o bot continua mostrando os resultados da pesquisa. Reinicie o bot após configurar.
+Obtenha a chave no [OpenCode Zen](https://opencode.ai/zen), [Groq](https://console.groq.com/keys), [OpenAI](https://platform.openai.com/api-keys) ou [Google AI Studio](https://aistudio.google.com/api-keys). Limites e cobrança dependem da conta e do provedor. Quando ativada, a IA recebe a pergunta e os trechos públicos encontrados. Se ela ficar indisponível, o bot continua mostrando os resultados da pesquisa, sem trocar automaticamente para outro provedor.
 
-Para usar Gemini, preencha `GEMINI_API_KEY=sua_chave` no `.env` da VM, sem `#` no início da linha, e use `/reiniciar`. Se houver outras chaves de IA preenchidas, a prioridade acima continua valendo. O `/logs` mostra o provedor e o modelo carregados na inicialização. Falhas de IA informam a causa na resposta e registram detalhes sem credenciais para o relatório privado.
+O Muse Spark Contributor Free está listado como gratuito por tempo limitado, sem garantia de uso ilimitado. Essa modalidade permite usar perguntas e respostas para treinamento de modelos da Meta; consulte as [condições do OpenCode Zen](https://opencode.ai/docs/zen/). A assinatura ChatGPT Plus não inclui créditos para a API da OpenAI.
+
+Preencha a chave escolhida no `.env` da VM, sem `#` no início da linha, e use `/reiniciar` depois de atualizar o código. Não coloque a chave no README nem no Git. O `/logs` mostra o provedor e o modelo carregados na inicialização. Falhas de IA informam a causa na resposta e registram detalhes sem credenciais para o relatório privado.
 
 ### Cookies do YouTube
 
