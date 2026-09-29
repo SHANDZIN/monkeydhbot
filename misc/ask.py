@@ -1,14 +1,14 @@
 """Comando /pergunta: pesquisa na internet e responde em PT-BR.
 
 Fontes gratuitas, sem chave obrigatória:
-  1. Wikipedia PT (resumo da página mais relevante)
+  1. Wikipedia PT (seleção de páginas relacionadas à pergunta)
   2. DuckDuckGo Instant Answer (resposta direta, sem chave)
   3. DuckDuckGo HTML (3 links como fontes alternativas)
 
 Se o dono configurar uma chave de IA no .env, o bot usa a IA para
 reescrever/sintetizar a resposta com base no contexto pesquisado
 (não inventa do zero). Ordem de preferência:
-  GROQ_API_KEY > OPENAI_API_KEY > GEMINI_API_KEY (ou GOOGLE_API_KEY)
+  OPENCODE_API_KEY > GROQ_API_KEY > OPENAI_API_KEY > GEMINI_API_KEY (ou GOOGLE_API_KEY)
 
 Uso: /pergunta o que é cromossomos?
 """
@@ -19,6 +19,7 @@ import logging
 import os
 import re
 import time
+import unicodedata
 from urllib.parse import parse_qs, quote, urlparse
 
 import httpx
@@ -104,37 +105,101 @@ def _decode_ddg_url(href: str) -> str:
 # Pesquisa
 # ---------------------------------------------------------------------------
 
+_SEARCH_STOPWORDS = set(
+    "a as o os um uma uns umas de da das do dos em no na nos nas por para com sem "
+    "e ou que qual quais quem como quando onde porque quanto quantos quantas "
+    "e sao eh foi ser se ao aos sobre entre me explique explicar significa significado "
+    "diferenca diferencas funciona funcionamento the what is are of in and to".split()
+)
+
+
+def _search_terms(text):
+    words = re.findall(r"[^\W_]+", text.lower(), re.UNICODE)
+    terms = []
+    for word in words:
+        word = "".join(c for c in unicodedata.normalize("NFKD", word)
+                       if not unicodedata.combining(c))
+        if word in _SEARCH_STOPWORDS or len(word) < 2:
+            continue
+        # Plurais simples: cromossomos/cromossomo, tensões/tensão.
+        if word.endswith("oes"):
+            word = word[:-3] + "ao"
+        elif len(word) > 4 and word.endswith("s") and not word.endswith("ss"):
+            word = word[:-1]
+        if word not in terms:
+            terms.append(word)
+    return terms
+
+
+def _search_relevance(query, text):
+    """Filtro lexical conservador; coincidência isolada não basta em perguntas compostas."""
+    terms = set(_search_terms(query))
+    if not terms:
+        return 0
+    matched = len(terms.intersection(_search_terms(text)))
+    coverage = matched / len(terms)
+    return coverage if matched >= min(2, len(terms)) and coverage >= 0.5 else 0
+
+
 async def _wiki_resumo(query: str, client: httpx.AsyncClient):
     """Retorna {'titulo','resumo','url'} ou None."""
     try:
         termo = re.sub(r"^(?:o que (?:é|e|são|sao)|quem (?:é|e|foi|são|sao))\s+",
                        "", query, flags=re.IGNORECASE).rstrip(" ?!")
-        r = await client.get(
-            "https://pt.wikipedia.org/w/api.php",
-            params={"action": "query", "list": "search", "srsearch": termo,
-                    "srlimit": 1, "srprop": "", "format": "json"},
-        )
-        r.raise_for_status()
-        hits = ((r.json() or {}).get("query") or {}).get("search") or []
-        if not hits or not hits[0].get("title"):
+        hits = {}
+        # No máximo duas consultas. A segunda remove palavras de pergunta e
+        # repetições que podem dominar a classificação do buscador.
+        for consulta in dict.fromkeys((termo, " ".join(_search_terms(query)))):
+            if not consulta:
+                continue
+            r = await client.get(
+                "https://pt.wikipedia.org/w/api.php",
+                params={"action": "query", "list": "search", "srsearch": consulta,
+                        "srlimit": 10, "srprop": "snippet", "format": "json"},
+            )
+            r.raise_for_status()
+            for hit in ((r.json() or {}).get("query") or {}).get("search") or []:
+                titulo = hit.get("title")
+                if titulo:
+                    snippet = _limpa(BeautifulSoup(
+                        hit.get("snippet") or "", "html.parser").get_text(" "))
+                    score = _search_relevance(query, titulo + " " + snippet)
+                    if titulo not in hits or score > hits[titulo][0]:
+                        hits[titulo] = (score, snippet)
+            if any(score == 1 for score, _ in hits.values()):
+                break
+
+        async def resumo_candidato(titulo, snippet):
+            try:
+                s = await client.get(
+                    "https://pt.wikipedia.org/api/rest_v1/page/summary/" + quote(titulo, safe=""),
+                    headers={"Accept": "application/json"})
+                s.raise_for_status()
+                data = s.json() or {}
+                if data.get("type") == "disambiguation":
+                    return None
+                resumo = _limpa(data.get("extract") or "")
+                # O trecho da busca pode vir de uma seção fora da introdução.
+                if snippet and snippet not in resumo:
+                    resumo = _cortar(resumo, 1100) + "\n" + snippet
+                if len(resumo) < 50 or not _search_relevance(query, titulo + " " + resumo):
+                    return None
+                url = ((data.get("content_urls") or {}).get("desktop") or {}).get("page")
+                return {"titulo": data.get("title") or titulo, "resumo": resumo,
+                        "url": url or ("https://pt.wikipedia.org/wiki/" + quote(titulo.replace(" ", "_")))}
+            except (httpx.HTTPError, ValueError, TypeError, AttributeError):
+                return None
+
+        ranked = sorted(hits, key=lambda title: hits[title][0], reverse=True)
+        candidates = await asyncio.gather(*(
+            resumo_candidato(title, hits[title][1]) for title in ranked[:3]
+            if hits[title][0] > 0))
+        valid = [item for item in candidates if item]
+        valid.sort(key=lambda item: _search_relevance(
+            query, item["titulo"] + " " + item["resumo"]), reverse=True)
+        if not valid:
             return None
-        titulo = hits[0]["title"]
-        s = await client.get(
-            "https://pt.wikipedia.org/api/rest_v1/page/summary/" + quote(titulo, safe=""),
-            headers={"Accept": "application/json"},
-        )
-        s.raise_for_status()
-        data = s.json() or {}
-        resumo = _limpa(data.get("extract") or "")
-        if len(resumo) < 50 or data.get("type") == "disambiguation":
-            # Desambiguação ou resumo vazio: não serve como resposta.
-            url = ((data.get("content_urls") or {}).get("desktop") or {}).get("page")
-            return {"titulo": data.get("title") or titulo, "resumo": "",
-                    "url": url or ("https://pt.wikipedia.org/wiki/" + quote(titulo.replace(" ", "_"))),
-                    "ambigua": True}
-        url = ((data.get("content_urls") or {}).get("desktop") or {}).get("page")
-        return {"titulo": data.get("title") or titulo, "resumo": resumo,
-                "url": url or ("https://pt.wikipedia.org/wiki/" + quote(titulo.replace(" ", "_")))}
+        return {**valid[0], "relacionadas": valid[1:]}
     except Exception as e:
         logger.warning("ask: wikipedia falhou (%s: %s)", type(e).__name__, str(e)[:120])
         return None
@@ -151,7 +216,7 @@ async def _ddg_instant(query: str, client: httpx.AsyncClient):
         r.raise_for_status()
         d = r.json() or {}
         texto = _limpa(d.get("AbstractText") or "")
-        if len(texto) >= 40:
+        if len(texto) >= 40 and _search_relevance(query, (d.get("Heading") or "") + " " + texto):
             return {"texto": texto, "url": d.get("AbstractURL") or "",
                     "fonte": d.get("AbstractSource") or "DuckDuckGo"}
         return None
@@ -166,6 +231,9 @@ async def _ddg_links(query: str, client: httpx.AsyncClient, n: int = 3):
         r = await client.get("https://html.duckduckgo.com/html/",
                              params={"q": query, "kl": "br-pt"})
         r.raise_for_status()
+        if r.status_code == 202 or "anomaly.js" in r.text or 'id="challenge-form"' in r.text:
+            logger.warning("ask: ddg html pediu verificação; pesquisa indisponível")
+            return []
         soup = BeautifulSoup(r.text, "html.parser")
         out = []
         for a in soup.select("a.result__a"):
@@ -176,6 +244,8 @@ async def _ddg_links(query: str, client: httpx.AsyncClient, n: int = 3):
             result = a.find_parent(class_="result")
             snippet = result.select_one(".result__snippet") if result else None
             resumo = _limpa(snippet.get_text(" ", strip=True)) if snippet else ""
+            if not _search_relevance(query, titulo + " " + resumo):
+                continue
             out.append({"titulo": titulo, "url": url, "resumo": resumo[:1000]})
             if len(out) >= n:
                 break
@@ -502,6 +572,12 @@ async def pesquisar(pergunta: str):
             _search_part(_wiki_resumo(pergunta, client), None),
             _search_part(_ddg_instant(pergunta, client), None),
             _search_part(_ddg_links(pergunta, client), []))
+        # Uma comparação pode precisar de mais de um artigo. Todos os trechos
+        # usados pela IA mantêm sua própria URL na lista de fontes.
+        for item in (wiki or {}).get("relacionadas", []):
+            if all(link["url"] != item["url"] for link in links):
+                links.append(item)
+        links = links[:4 - bool(wiki) - bool(instant)]
         contexto = "\n\n".join(p for p in [
             (f"Wikipédia ({wiki['titulo']}): {wiki['resumo']}" if wiki and wiki.get("resumo") else ""),
             (f"DuckDuckGo ({instant['fonte']}): {instant['texto']}" if instant else ""),

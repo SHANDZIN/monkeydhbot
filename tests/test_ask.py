@@ -20,7 +20,7 @@ class SearchTests(unittest.IsolatedAsyncioTestCase):
         <a class="result__snippet">Trecho <b>da pesquisa</b>.</a></div>"""
         async with Client(transport=httpx.MockTransport(
                 lambda r: httpx.Response(200, text=markup))) as client:
-            results = await ask._ddg_links("pergunta", client)
+            results = await ask._ddg_links("pesquisa", client)
         self.assertEqual(results, [{"titulo": "Fonte", "url": "https://example.com/a%3Fb",
                                     "resumo": "Trecho da pesquisa ."}])
 
@@ -35,6 +35,107 @@ class SearchTests(unittest.IsolatedAsyncioTestCase):
         async with Client(transport=httpx.MockTransport(respond)) as client:
             result = await ask._wiki_resumo("o que é cromossomos?", client)
         self.assertIn("material genético", result["resumo"])
+
+    def test_search_relevance_handles_accents_plurals_and_repeated_words(self):
+        question = "o que é linha de fase e linha de tensão?"
+        self.assertEqual(ask._search_terms(question), ["linha", "fase", "tensao"])
+        self.assertEqual(ask._search_relevance(
+            question, "Linha 4-Amarela do Metrô de São Paulo"), 0)
+        self.assertGreater(ask._search_relevance(
+            question, "Tensões de linha e de fase em circuitos elétricos"), 0)
+        self.assertGreater(ask._search_relevance("o que são cromossomos?", "Cromossomo"), 0)
+
+    async def test_wikipedia_skips_metro_and_keeps_complementary_electrical_sources(self):
+        fetched = []
+        def respond(request):
+            if request.url.path == "/w/api.php":
+                self.assertEqual(request.url.params["srlimit"], "10")
+                return httpx.Response(200, json={"query": {"search": [
+                    {"title": "Linha 4 do Metropolitano de São Paulo",
+                     "snippet": "Linha 4-Amarela do Metrô de São Paulo."},
+                    {"title": "Sistema trifásico",
+                     "snippet": "Tensão de fase e tensão de linha na ligação delta."},
+                    {"title": "Partida estrela-triângulo",
+                     "snippet": "Tensão de fase e de linha na ligação estrela."},
+                ]}})
+            fetched.append(request.url.path)
+            return httpx.Response(200, json={
+                "extract": "Os sistemas elétricos podem utilizar diferentes ligações para alimentar as cargas."})
+        async with Client(transport=httpx.MockTransport(respond)) as client:
+            result = await ask._wiki_resumo("o que é linha de fase e linha de tensão?", client)
+        self.assertEqual(result["titulo"], "Sistema trifásico")
+        self.assertEqual(result["relacionadas"][0]["titulo"], "Partida estrela-triângulo")
+        self.assertIn("Tensão de fase", result["resumo"])
+        self.assertEqual(len(fetched), 2)
+        self.assertFalse(any("Metropolitano" in path for path in fetched))
+
+    async def test_wikipedia_retries_with_keywords_when_first_results_are_unrelated(self):
+        searches = []
+        def respond(request):
+            if request.url.path == "/w/api.php":
+                searches.append(request.url.params["srsearch"])
+                hit = {"title": "Linha 4", "snippet": "Metrô de São Paulo"}
+                if len(searches) == 2:
+                    hit = {"title": "Sistema trifásico", "snippet": "Tensão de fase e de linha."}
+                return httpx.Response(200, json={"query": {"search": [hit]}})
+            return httpx.Response(200, json={
+                "extract": "Tensão de fase e tensão de linha são grandezas usadas nos sistemas trifásicos."})
+        async with Client(transport=httpx.MockTransport(respond)) as client:
+            result = await ask._wiki_resumo("o que é linha de fase e linha de tensão?", client)
+        self.assertEqual(searches, ["linha de fase e linha de tensão", "linha fase tensao"])
+        self.assertEqual(result["titulo"], "Sistema trifásico")
+
+    async def test_unrelated_wikipedia_results_do_not_reach_ai_or_sources(self):
+        requests = []
+        def respond(request):
+            requests.append(request)
+            return httpx.Response(200, json={"query": {"search": [{
+                "title": "Linha 4 do Metropolitano de São Paulo", "snippet": "Linha do metrô."}]}})
+        with patch.object(ask.httpx, "AsyncClient", side_effect=lambda **kwargs:
+                          Client(transport=httpx.MockTransport(respond), **kwargs)), \
+                patch.object(ask, "_ddg_instant", AsyncMock(return_value=None)), \
+                patch.object(ask, "_ddg_links", AsyncMock(return_value=[])), \
+                patch.object(ask, "_ia_resumir", AsyncMock()) as ai:
+            result = await ask.pesquisar("o que é linha de fase e linha de tensão?")
+        ai.assert_not_awaited()
+        self.assertEqual(len(requests), 2)
+        self.assertIn("Não encontrei fontes", result)
+        self.assertNotIn("Metropolitano", result)
+
+    async def test_ddg_discards_unrelated_results_and_detects_challenge(self):
+        markup = """<div class="result"><a class="result__a" href="https://example.com/metro">
+        Linha 4 do metrô</a><span class="result__snippet">Linha do metrô de São Paulo.</span></div>
+        <div class="result"><a class="result__a" href="https://example.com/eletrica">
+        Tensão de fase e de linha</a><span class="result__snippet">Explicação de circuitos.</span></div>"""
+        async with Client(transport=httpx.MockTransport(
+                lambda r: httpx.Response(200, text=markup))) as client:
+            result = await ask._ddg_links("linha de fase e linha de tensão", client)
+        self.assertEqual([item["url"] for item in result], ["https://example.com/eletrica"])
+        async with Client(transport=httpx.MockTransport(
+                lambda r: httpx.Response(202, text=markup))) as client:
+            with self.assertLogs(ask.logger, level="WARNING"):
+                result = await ask._ddg_links("linha de fase e linha de tensão", client)
+        self.assertEqual(result, [])
+
+    async def test_ddg_instant_discards_unrelated_abstract(self):
+        async with Client(transport=httpx.MockTransport(lambda r: httpx.Response(200, json={
+                "Heading": "Linha 4", "AbstractText":
+                "Linha 4-Amarela do Metrô de São Paulo liga as estações Luz e Vila Sônia."}))) as client:
+            self.assertIsNone(await ask._ddg_instant("linha de fase e linha de tensão", client))
+
+    async def test_complementary_wikipedia_articles_reach_ai_and_source_links(self):
+        with patch.object(ask, "_wiki_resumo", AsyncMock(return_value={
+                "titulo": "Sistema trifásico", "url": "https://example.com/trifasico",
+                "resumo": "Trecho sobre tensão", "relacionadas": [{
+                    "titulo": "Ligação estrela", "url": "https://example.com/estrela",
+                    "resumo": "Trecho complementar sobre fases"}]})), \
+                patch.object(ask, "_ddg_instant", AsyncMock(return_value=None)), \
+                patch.object(ask, "_ddg_links", AsyncMock(return_value=[])), \
+                patch.object(ask, "_ia_resumir", AsyncMock(return_value="Resposta")) as ai:
+            result = await ask.pesquisar("tensão de fase e de linha")
+        self.assertIn("Trecho complementar", ai.call_args.args[1])
+        self.assertIn("https://example.com/estrela", result)
+        self.assertIn("https://example.com/trifasico", result)
 
     async def test_search_does_not_ask_ai_to_guess_from_link_titles(self):
         with patch.object(ask, "_wiki_resumo", AsyncMock(return_value=None)), \
