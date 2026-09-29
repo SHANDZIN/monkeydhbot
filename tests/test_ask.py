@@ -53,6 +53,9 @@ class SearchTests(unittest.IsolatedAsyncioTestCase):
                 return httpx.Response(200, json={"query": {"search": [
                     {"title": "Linha 4 do Metropolitano de São Paulo",
                      "snippet": "Linha 4-Amarela do Metrô de São Paulo."},
+                    {"title": "Linha de Sintra",
+                     "snippet": "Nos anos 90 iniciou-se outra fase de modernização da linha, "
+                                "com a instalação de novos equipamentos."},
                     {"title": "Sistema trifásico",
                      "snippet": "Tensão de fase e tensão de linha na ligação delta."},
                     {"title": "Partida estrela-triângulo",
@@ -68,6 +71,42 @@ class SearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Tensão de fase", result["resumo"])
         self.assertEqual(len(fetched), 2)
         self.assertFalse(any("Metropolitano" in path for path in fetched))
+        self.assertFalse(any("Sintra" in path for path in fetched))
+
+    def test_railway_modernization_is_not_an_electrical_definition(self):
+        query = "o que é linha de fase e linha de tensão?"
+        self.assertEqual(ask._search_relevance(query,
+            "Linha de Sintra. Nos anos 90 iniciou-se outra fase de modernização da linha, "
+            "com a instalação de novos equipamentos."), 0)
+        # Nem mesmo as três palavras bastam se aparecem soltas, com outros sentidos.
+        self.assertEqual(ask._search_relevance(query,
+            "Linha de Sintra. A primeira fase da modernização terminou. "
+            "A tensão nominal foi alterada."), 0)
+        # A mesma página continua válida para uma pergunta sobre a ferrovia.
+        self.assertGreater(ask._search_relevance("o que é a linha de Sintra?",
+            "A Linha de Sintra é uma ligação ferroviária entre Lisboa e Sintra."), 0)
+        self.assertGreater(ask._search_relevance(query,
+            "Em delta, a tensão de fase é igual à tensão de linha."), 0)
+
+    async def test_all_search_sources_reject_sintra_for_electrical_question(self):
+        question = "o que é linha de fase e linha de tensão?"
+        title = "Linha de Sintra"
+        text = ("A Linha de Sintra é uma ligação ferroviária. "
+                "Nos anos 90 iniciou-se outra fase de modernização da linha.")
+        async def run(instant=False):
+            def respond(request):
+                if instant:
+                    return httpx.Response(200, json={
+                        "Heading": title, "AbstractText": text,
+                        "AbstractURL": "https://pt.wikipedia.org/wiki/Linha_de_Sintra"})
+                return httpx.Response(200, text=f'<div class="result">'
+                    f'<a class="result__a" href="https://pt.wikipedia.org/wiki/Linha_de_Sintra">'
+                    f'{title}</a><span class="result__snippet">{text}</span></div>')
+            async with Client(transport=httpx.MockTransport(respond)) as client:
+                return await (ask._ddg_instant(question, client) if instant
+                              else ask._ddg_links(question, client))
+        self.assertEqual(await run(), [])
+        self.assertIsNone(await run(instant=True))
 
     async def test_wikipedia_retries_with_keywords_when_first_results_are_unrelated(self):
         searches = []
@@ -180,17 +219,18 @@ class SearchTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(body["generationConfig"]["thinkingConfig"],
                                          {"thinkingLevel": "MINIMAL"})
                         return httpx.Response(200, json={"candidates": [{"content": {"parts": [
-                            {"text": "interno", "thought": True}, {"text": "Resposta"}]}}]})
+                            {"text": "interno", "thought": True}, {"text": "Resposta\n\nSegundo parágrafo"}]}}]})
                     self.assertEqual(request.headers["Authorization"], "Bearer test-secret")
                     self.assertIn("max_completion_tokens", body)
                     if provider == "groq":
                         self.assertEqual(body["model"], "openai/gpt-oss-20b")
                         self.assertEqual(body["reasoning_effort"], "low")
-                    return httpx.Response(200, json={"choices": [{"message": {"content": "Resposta"}}]})
+                    return httpx.Response(200, json={"choices": [{
+                        "message": {"content": "Resposta\n\nSegundo parágrafo"}}]})
                 with patch.dict(os.environ, {key: "test-secret"}, clear=True):
                     async with Client(transport=httpx.MockTransport(respond)) as client:
                         result = await ask._ia_resumir("Pergunta", "Contexto", client)
-                self.assertEqual(result, "Resposta")
+                self.assertEqual(result, "Resposta\n\nSegundo parágrafo")
 
     def test_opencode_priority_default_model_and_blank_key(self):
         env = {"OPENCODE_API_KEY": " test-secret ", "OPENAI_API_KEY": "other-secret",
@@ -225,13 +265,13 @@ class SearchTests(unittest.IsolatedAsyncioTestCase):
                 {"type": "message", "role": "user", "content": [
                     {"type": "output_text", "text": "entrada"}]},
                 {"type": "message", "role": "assistant", "status": "completed", "content": [
-                    {"type": "output_text", "text": "Resposta"},
+                    {"type": "output_text", "text": "Resposta\n\nTexto"},
                     {"type": "output_text", "text": "pesquisada"}]},
             ]})
         with patch.dict(os.environ, {"OPENCODE_API_KEY": "test-secret"}, clear=True):
             async with Client(transport=httpx.MockTransport(respond)) as client:
                 result = await ask._ia_resumir("Pergunta", "Contexto", client)
-        self.assertEqual(result, "Resposta pesquisada")
+        self.assertEqual(result, "Resposta\n\nTexto pesquisada")
 
     async def test_opencode_rejects_empty_incomplete_refused_and_invalid_responses(self):
         cases = (
@@ -445,6 +485,31 @@ class SearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(cancelled.is_set())
         self.assertIn("Texto pesquisado", result)
         self.assertIn("prazo", result)
+
+    def test_ai_response_keeps_paragraphs_and_formats_bold_list_items(self):
+        answer = ("Introdução.\n\n- **Primeiro termo**: primeira explicação.\n"
+                  "- **Segundo termo**: segunda explicação.\n\nConclusão.")
+        result = ask.montar_resposta("Pergunta?", None, None, [], answer)
+        self.assertIn("Introdução.\n\n• <b>Primeiro termo</b>: primeira explicação.\n"
+                      "• <b>Segundo termo</b>: segunda explicação.\n\nConclusão.", result)
+        self.assertNotIn("**", result)
+        # Também cobre o formato compacto mostrado na captura do usuário.
+        compact = ask._formatar_ia(
+            "Introdução. - **Primeiro termo**: explicação. - **Segundo termo**: explicação.")
+        self.assertIn("Introdução.\n\n• <b>Primeiro termo</b>", compact)
+        self.assertIn("explicação.\n\n• <b>Segundo termo</b>", compact)
+
+    def test_ai_formatting_escapes_html_and_keeps_tags_balanced_when_truncated(self):
+        answer = '**<script>alert("x")</script> & exemplo**\n\n' + "**" + "<&" * 1500 + "**"
+        result = ask.montar_resposta("Pergunta?", None, None, [], answer)
+        self.assertIn("&lt;script&gt;", result)
+        self.assertNotIn("<script>", result)
+        self.assertNotIn("**", result)
+        self.assertEqual(result.count("<b>"), result.count("</b>"))
+        self.assertLessEqual(len(result), 3900)
+        parsed = BeautifulSoup(result, "html.parser")
+        self.assertTrue(all(tag.name in ("b", "i") for tag in parsed.find_all()))
+        self.assertIn('<script>alert("x")</script> & exemplo', parsed.get_text())
 
     def test_html_limits_and_unsafe_links(self):
         result = ask.montar_resposta("<&" * 400, None, None, [
