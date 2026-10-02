@@ -12,6 +12,7 @@ from telegram import (
     InlineKeyboardMarkup,
     InputMediaPhoto,
     InlineQueryResultArticle,
+    InlineQueryResultsButton,
     InputTextMessageContent,
 )
 from telegram.ext import ContextTypes
@@ -182,8 +183,8 @@ async def yt_inline(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = (iq.query or "").strip()
     if len(q) < 2:
         try:
-            await iq.answer([], switch_pm_text="Digite o nome da música…",
-                            switch_pm_parameter="yt", cache_time=0)
+            await iq.answer([], button=InlineQueryResultsButton(
+                text="Digite o nome da música…", start_parameter="yt"), cache_time=0)
         except Exception:
             pass
         return
@@ -192,15 +193,15 @@ async def yt_inline(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except Exception:
         logger.exception("Falha na busca inline | query=%s", q[:60])
         try:
-            await iq.answer([], switch_pm_text="Erro na busca — abrir bot",
-                            switch_pm_parameter="yt", cache_time=10)
+            await iq.answer([], button=InlineQueryResultsButton(
+                text="Erro na busca — abrir bot", start_parameter="yt"), cache_time=10)
         except Exception:
             pass
         return
     if not results:
         try:
-            await iq.answer([], switch_pm_text="Nada encontrado — abrir bot",
-                            switch_pm_parameter="yt", cache_time=10)
+            await iq.answer([], button=InlineQueryResultsButton(
+                text="Nada encontrado — abrir bot", start_parameter="yt"), cache_time=10)
         except Exception:
             pass
         return
@@ -226,8 +227,8 @@ async def yt_inline(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except Exception:
             continue
     try:
-        await iq.answer(articles, switch_pm_text="⬇️ Baixar — abrir privado",
-                        switch_pm_parameter="yt", cache_time=60)
+        await iq.answer(articles, button=InlineQueryResultsButton(
+            text="⬇️ Baixar — abrir privado", start_parameter="yt"), cache_time=60)
     except Exception:
         logger.exception("Falha ao responder inline")
 
