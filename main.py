@@ -11,8 +11,6 @@ from telegram.ext import (
     CommandHandler,
     CallbackQueryHandler,
     MessageHandler,
-    InlineQueryHandler,
-    ChosenInlineResultHandler,
     ContextTypes,
     filters
 )
@@ -32,7 +30,7 @@ from games.damas import callback_damas
 from games.memoria import callback_memoria, shutdown_memoria
 from games.minas import callback_minas
 from lobby import cmd_jogar, callback_lobby
-from media.youtube import cmd_yt, yt_inline, yt_chosen, youtube_button_handler, YOUTUBE_API_KEY, api_selftest
+from media.youtube import cmd_yt, youtube_button_handler, YOUTUBE_API_KEY, api_selftest
 from media.downloader import download_worker, user_flood_map, cookies_status, find_cookies, N_DL_WORKERS, MAX_WORKERS, cookies_doc_handler, _has_impersonate
 from media.autodl import auto_dl
 from rotina import contar_msg, rotina_loop, cmd_backup, limpeza_diaria, cmd_restart, cmd_atualizar, cmd_restaurar
@@ -189,8 +187,6 @@ def main():
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CallbackQueryHandler(help_callback, pattern=r"^help_"))
     app.add_handler(CommandHandler("yt", cmd_yt, block=False))
-    app.add_handler(InlineQueryHandler(yt_inline, block=False))
-    app.add_handler(ChosenInlineResultHandler(yt_chosen, block=False))
     app.add_handler(CommandHandler("pergunta", cmd_pergunta, block=False))
     app.add_handler(CallbackQueryHandler(gsm_callback, pattern=r"^gsm_"))
     app.add_handler(CallbackQueryHandler(youtube_button_handler))
