@@ -4,6 +4,7 @@ import re
 import uuid
 import time
 import asyncio
+from types import SimpleNamespace as _NS
 import httpx
 import yt_dlp
 from telegram import (
@@ -247,6 +248,59 @@ async def yt_inline(update: Update, context: ContextTypes.DEFAULT_TYPE):
             text="⬇️ Baixar — abrir privado", start_parameter="yt"), cache_time=60)
     except Exception:
         logger.exception("Falha ao responder inline")
+
+
+async def yt_chosen(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Escolheu um resultado no inline → o áudio cai no privado.
+
+    O Telegram não informa ao bot o chat onde o inline foi usado e não
+    deixa o bot postar arquivo num chat onde ele não está. O possível é:
+    música em cache vai na hora; música nova entra na fila e o worker
+    entrega no privado de quem escolheu (precisa ter dado /start).
+    """
+    chosen = update.chosen_inline_result
+    if not chosen or not chosen.from_user:
+        return
+    vid = (chosen.result_id or "").strip()
+    if len(vid) != 11 or not re.fullmatch(r'[A-Za-z0-9_-]{11}', vid):
+        return
+    url = f"https://www.youtube.com/watch?v={vid}"
+    uid = chosen.from_user.id
+    if (url, 'audio') in active_downloads:
+        try:
+            await context.bot.send_message(chat_id=uid, text="Já estou baixando esse. 🔄")
+        except Exception:
+            logger.warning("Escolha inline duplicada sem privado acessível | user=%s", uid)
+        return
+    try:
+        fid = get_cached_kind(url, 'audio', None)
+    except Exception:
+        fid = None
+    if fid:
+        try:
+            await send_with_retry(
+                lambda: context.bot.send_audio(chat_id=uid, audio=fid,
+                                               caption=f"🎵 Escolha do inline\n{url}"),
+                uid, "áudio da escolha inline")
+        except Exception:
+            logger.warning("Sem privado para entregar escolha inline | user=%s", uid)
+        return
+    try:
+        status = await send_with_retry(
+            lambda: context.bot.send_message(
+                chat_id=uid, text="⬇️ Baixando sua escolha do inline..."),
+            uid, "status da escolha inline")
+    except Exception:
+        logger.warning("Sem privado para entregar escolha inline | user=%s", uid)
+        return
+    active_downloads.add((url, 'audio'))
+    tup = (_NS(effective_chat=_NS(id=uid)), context, url, status,
+           'audio', '720', f'youtube {vid}')
+    try:
+        download_queue.put_nowait(tup)
+    except BaseException:
+        active_downloads.discard((url, 'audio'))
+        raise
 
 
 async def cmd_yt(update: Update, context: ContextTypes.DEFAULT_TYPE):
