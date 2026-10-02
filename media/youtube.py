@@ -12,6 +12,7 @@ from telegram import (
     InlineKeyboardMarkup,
     InputMediaPhoto,
     InlineQueryResultArticle,
+    InlineQueryResultCachedAudio,
     InlineQueryResultsButton,
     InputTextMessageContent,
 )
@@ -215,6 +216,21 @@ async def yt_inline(update: Update, context: ContextTypes.DEFAULT_TYPE):
         thumb = _thumbnail_url(item)
         vid = item.get('id') if isinstance(item.get('id'), str) else None
         aid = vid if vid and len(vid) <= 64 else uuid.uuid4().hex
+        try:
+            fid = get_cached_kind(url, 'audio', None)
+        except Exception:
+            fid = None
+        if fid:
+            try:
+                articles.append(InlineQueryResultCachedAudio(
+                    id=aid, audio_file_id=fid,
+                    caption=f"🎵 {title}\n👤 {uploader}",
+                    reply_markup=InlineKeyboardMarkup([[
+                        InlineKeyboardButton("▶️ Ver no YouTube", url=url)]]),
+                ))
+                continue
+            except Exception:
+                pass
         text = f"🎵 {title}\n👤 {uploader}\n{url}\n\n⬇️ Baixe com /yt no privado do bot."
         try:
             articles.append(InlineQueryResultArticle(
