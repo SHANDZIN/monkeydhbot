@@ -271,7 +271,10 @@ async def cmd_yt(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         sid = str(uuid.uuid4())[:8]
         _sweep_searches(context.user_data)
-        context.user_data[f'search_{sid}'] = {'results': results, 'owner': user_id, 'ts': time.time()}
+        is_playlist = query.startswith("http") and len(results) > 1
+        playlist_n = min(len(results), 20) if is_playlist else 0
+        context.user_data[f'search_{sid}'] = {'results': results, 'owner': user_id,
+                                              'ts': time.time(), 'playlist': is_playlist}
 
         await status.delete()
         item = results[0]
@@ -279,7 +282,9 @@ async def cmd_yt(update: Update, context: ContextTypes.DEFAULT_TYPE):
         caption = f"🎵 **{md_esc((item.get('title') or 'Sem título')[:200])}**\n👤 {md_esc(item.get('uploader', 'Desconhecido'))}"
         if not query.startswith("http") and used_query != query:
             caption += f"\n🔎 Nada para \"{md_esc(query[:60])}\", mostrando \"{md_esc(used_query)}\""
-        kb = get_slide_keyboard(0, len(results), sid)
+        if is_playlist:
+            caption += f"\n📃 Playlist detectada ({len(results)} faixas — botão baixa até {playlist_n} áudios separados)."
+        kb = get_slide_keyboard(0, len(results), sid, playlist=is_playlist, playlist_n=playlist_n)
         if thumb_url:
             try:
                 await update.message.reply_photo(
@@ -321,7 +326,7 @@ async def cmd_yt(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await _responder_erro(f"❌ Erro na busca: `{md_esc(err[:300])}`", com_markdown=True)
 
 
-def get_slide_keyboard(index, total, sid, state="main"):
+def get_slide_keyboard(index, total, sid, state="main", playlist=False, playlist_n=0):
     kb = []
     if state == "main":
         nav = []
@@ -331,6 +336,9 @@ def get_slide_keyboard(index, total, sid, state="main"):
         kb.append(nav)
         kb.append([InlineKeyboardButton("🎵 Áudio", callback_data=f"dl_a:{index}:{sid}"),
                    InlineKeyboardButton("🎬 Vídeo", callback_data=f"ask_v:{index}:{sid}")])
+        if playlist and total > 1 and playlist_n > 1:
+            kb.append([InlineKeyboardButton(f"📥 Playlist completa ({playlist_n} áudios)",
+                                            callback_data=f"dl_pl:0:{sid}")])
     elif state == "video_res":
         kb.append([InlineKeyboardButton("1080p", callback_data=f"dl_v:{index}:{sid}:1080"),
                    InlineKeyboardButton("720p", callback_data=f"dl_v:{index}:{sid}:720")])
@@ -450,6 +458,79 @@ async def youtube_button_handler(update: Update, context: ContextTypes.DEFAULT_T
             pass
         return
 
+    if action == "dl_pl":
+        items = [r for r in (session.get('results') or []) if isinstance(r, dict) and r.get('id')][:20]
+        tracks = []
+        seen = set()
+        for item in items:
+            url = _watch_url(item)
+            if not url or url in seen:
+                continue
+            seen.add(url)
+            if (url, 'audio') in active_downloads:
+                continue
+            tracks.append((url, str(item.get('title') or 'media')[:200]))
+        if not tracks:
+            await query.answer("Nada novo — tudo já está na fila.", show_alert=True)
+            return
+        try:
+            await query.answer(f"📥 Playlist na fila: {len(tracks)} áudios.")
+        except Exception:
+            pass
+        chat_id = update.effective_chat.id
+        try:
+            summary = await send_with_retry(
+                lambda: query.message.reply_text(
+                    f"📥 Playlist na fila: {len(tracks)} áudios — cada faixa sai separada conforme pronta."
+                    + (" (limite de 20 por vez)" if len(session.get('results') or []) > 20 else "")),
+                chat_id, "status da playlist")
+        except Exception:
+            summary = None
+        queued = 0
+        for pos, (url, title) in enumerate(tracks, 1):
+            fid = get_cached_kind(url, 'audio', None)
+            if fid:
+                try:
+                    await send_with_retry(
+                        lambda fid=fid: query.message.reply_audio(audio=fid),
+                        chat_id, "reenvio áudio da playlist")
+                    continue
+                except Exception:
+                    pass
+            if (url, 'audio') in active_downloads:
+                continue
+            active_downloads.add((url, 'audio'))
+            try:
+                try:
+                    st = await send_with_retry(
+                        lambda url=url, pos=pos, title=title: query.message.reply_text(
+                            f"⏳ ({pos}/{len(tracks)}) {title[:60]} — na fila"),
+                        chat_id, "status da faixa")
+                except Exception:
+                    st = summary
+                tup = (update, context, url, st if st is not None else query.message,
+                       'audio', '720', title)
+                try:
+                    download_queue.put_nowait(tup)
+                except BaseException:
+                    active_downloads.discard((url, 'audio'))
+                    raise
+                else:
+                    queued += 1
+            except Exception:
+                active_downloads.discard((url, 'audio'))
+                logger.exception("Falha ao enfileirar faixa da playlist")
+        try:
+            await _remove_download_panel(query.message)
+        except Exception:
+            pass
+        if summary is not None and queued == 0:
+            try:
+                await edit_status(summary, "✅ Playlist pronta — tudo já estava em cache.")
+            except Exception:
+                pass
+        return
+
     try:
         index = int(data[1])
     except (ValueError, IndexError):
@@ -480,7 +561,10 @@ async def youtube_button_handler(update: Update, context: ContextTypes.DEFAULT_T
             t_url = _thumbnail_url(item)
             caption = (f"🎵 **{md_esc((item.get('title') or 'Sem título')[:200])}**\n"
                        f"👤 {md_esc(item.get('uploader', 'Desconhecido'))}")
-            keyboard = get_slide_keyboard(index, len(results), sid, "main")
+            playlist = bool(session.get('playlist'))
+            keyboard = get_slide_keyboard(index, len(results), sid, "main",
+                                          playlist=playlist,
+                                          playlist_n=min(len(results), 20))
             if getattr(query.message, 'photo', None):
                 if t_url:
                     media = InputMediaPhoto(t_url, caption=caption, parse_mode='Markdown')
