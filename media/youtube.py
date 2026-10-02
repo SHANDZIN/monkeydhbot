@@ -11,6 +11,8 @@ from telegram import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     InputMediaPhoto,
+    InlineQueryResultArticle,
+    InputTextMessageContent,
 )
 from telegram.ext import ContextTypes
 from dotenv import load_dotenv
@@ -110,6 +112,126 @@ async def api_selftest():
         print(f"🔑 API selftest FALHOU: {str(e)[:200]}")
 
 
+async def yt_buscar(query, limite=20):
+    """Busca do /yt reutilizável no modo inline. Retorna (results, used_query)."""
+    query = (query or "").strip()
+    if query.startswith("http"):
+        info = await yt_search_ydl(query)
+        results = (info or {}).get('entries') or [info]
+        used_query = query
+    else:
+        variants = [query]
+        _w = query.split()
+        while len(_w) > 1:
+            _w = _w[:-1]
+            variants.append(" ".join(_w))
+        results = []
+        used_query = query
+        last_search_err = None
+        for q in variants:
+            try:
+                if YOUTUBE_API_KEY:
+                    try:
+                        cand = await yt_search_api(q)
+                    except Exception as e_api:
+                        print(f"Data API falhou ({str(e_api)[:150]}), caindo p/ yt-dlp...")
+                        info = await yt_search_ydl(f"ytsearch20:{q}")
+                        cand = (info or {}).get('entries') or []
+                else:
+                    info = await yt_search_ydl(f"ytsearch20:{q}")
+                    cand = (info or {}).get('entries') or []
+                cand = [r for r in cand if isinstance(r, dict) and r.get('id')]
+                if cand:
+                    results = cand
+                    used_query = q
+                    break
+                print(f"Busca '{q}' sem resultados, encurtando...")
+            except Exception as e_q:
+                last_search_err = e_q
+                print(f"Busca '{q}' falhou: {str(e_q)[:120]}")
+                continue
+        if not results and last_search_err is not None:
+            raise last_search_err
+    results = [r for r in results if isinstance(r, dict) and r.get('id')]
+    for r in results:
+        if isinstance(r, dict):
+            if r.get('title'):
+                r['title'] = txt(r['title'])
+            if r.get('uploader'):
+                r['uploader'] = txt(r['uploader'])
+    return results[:limite], used_query
+
+
+def _watch_url(item):
+    vid = item.get('id') or ""
+    page = item.get('webpage_url') or ""
+    if page.startswith("http"):
+        return page
+    if vid.startswith("http"):
+        return vid
+    if len(vid) == 11 and re.match(r'^[A-Za-z0-9_-]+$', vid):
+        return f"https://www.youtube.com/watch?v={vid}"
+    return None
+
+
+async def yt_inline(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Modo inline do /yt: @bot música → links com botão de baixar no privado."""
+    iq = update.inline_query
+    if not iq:
+        return
+    q = (iq.query or "").strip()
+    if len(q) < 2:
+        try:
+            await iq.answer([], switch_pm_text="Digite o nome da música…",
+                            switch_pm_parameter="yt", cache_time=0)
+        except Exception:
+            pass
+        return
+    try:
+        results, _used = await yt_buscar(q, limite=15)
+    except Exception:
+        logger.exception("Falha na busca inline | query=%s", q[:60])
+        try:
+            await iq.answer([], switch_pm_text="Erro na busca — abrir bot",
+                            switch_pm_parameter="yt", cache_time=10)
+        except Exception:
+            pass
+        return
+    if not results:
+        try:
+            await iq.answer([], switch_pm_text="Nada encontrado — abrir bot",
+                            switch_pm_parameter="yt", cache_time=10)
+        except Exception:
+            pass
+        return
+    articles = []
+    for item in results:
+        url = _watch_url(item)
+        if not url:
+            continue
+        title = str(item.get('title') or 'Sem título')[:200]
+        uploader = str(item.get('uploader') or 'Desconhecido')[:100]
+        thumb = _thumbnail_url(item)
+        vid = item.get('id') if isinstance(item.get('id'), str) else None
+        aid = vid if vid and len(vid) <= 64 else uuid.uuid4().hex
+        text = f"🎵 {title}\n👤 {uploader}\n{url}\n\n⬇️ Baixe com /yt no privado do bot."
+        try:
+            articles.append(InlineQueryResultArticle(
+                id=aid, title=title, description=uploader,
+                thumbnail_url=thumb,
+                input_message_content=InputTextMessageContent(text),
+                reply_markup=InlineKeyboardMarkup([[
+                    InlineKeyboardButton("▶️ Ver no YouTube", url=url)]]),
+            ))
+        except Exception:
+            continue
+    try:
+        await iq.answer(articles, switch_pm_text="⬇️ Baixar — abrir privado",
+                        switch_pm_parameter="yt", cache_time=60)
+    except Exception:
+        logger.exception("Falha ao responder inline")
+
+
 async def cmd_yt(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.effective_user:
         return
@@ -136,51 +258,7 @@ async def cmd_yt(update: Update, context: ContextTypes.DEFAULT_TYPE):
     status = await update.message.reply_text("🔍 Buscando...")
 
     try:
-        if query.startswith("http"):
-            info = await yt_search_ydl(query)
-            results = (info or {}).get('entries') or [info]
-            used_query = query
-        else:
-            variants = [query]
-            _w = query.split()
-            while len(_w) > 1:
-                _w = _w[:-1]
-                variants.append(" ".join(_w))
-            results = []
-            used_query = query
-            last_search_err = None
-            for q in variants:
-                try:
-                    if YOUTUBE_API_KEY:
-                        try:
-                            cand = await yt_search_api(q)
-                        except Exception as e_api:
-                            print(f"Data API falhou ({str(e_api)[:150]}), caindo p/ yt-dlp...")
-                            info = await yt_search_ydl(f"ytsearch20:{q}")
-                            cand = (info or {}).get('entries') or []
-                    else:
-                        info = await yt_search_ydl(f"ytsearch20:{q}")
-                        cand = (info or {}).get('entries') or []
-                    cand = [r for r in cand if isinstance(r, dict) and r.get('id')]
-                    if cand:
-                        results = cand
-                        used_query = q
-                        break
-                    print(f"Busca '{q}' sem resultados, encurtando...")
-                except Exception as e_q:
-                    last_search_err = e_q
-                    print(f"Busca '{q}' falhou: {str(e_q)[:120]}")
-                    continue
-            if not results and last_search_err is not None:
-                raise last_search_err
-
-        results = [r for r in results if isinstance(r, dict) and r.get('id')]
-        for r in results:
-            if isinstance(r, dict):
-                if r.get('title'):
-                    r['title'] = txt(r['title'])
-                if r.get('uploader'):
-                    r['uploader'] = txt(r['uploader'])
+        results, used_query = await yt_buscar(query)
 
         if not results:
             await status.edit_text(
