@@ -4,7 +4,6 @@ import os
 import re
 import sqlite3
 import time
-from misc.cotacoes import moedas_texto
 from telegram import Update
 from telegram.ext import ContextTypes
 from telegram.helpers import escape_markdown
@@ -47,14 +46,6 @@ def clima_chats():
         conn.close()
 
 
-
-
-async def cmd_dolar(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    t = await moedas_texto()
-    if t:
-        await update.message.reply_text(t, parse_mode='Markdown')
-    else:
-        await update.message.reply_text("❌ Não consegui buscar a cotação agora.")
 
 
 WMO = {

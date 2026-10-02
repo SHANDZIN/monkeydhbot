@@ -7,7 +7,7 @@ import os
 import tempfile
 from telegram import Update
 from telegram.ext import ContextTypes
-from utils import moedas_texto, clima_chats, clima_texto, owner_id
+from utils import clima_chats, clima_texto, owner_id
 
 BASE_ROT = os.path.dirname(os.path.abspath(__file__))
 DB_ROT = os.path.join(BASE_ROT, "rotina.db")
@@ -433,16 +433,6 @@ async def rotina_loop(app):
             dm = time.gmtime(agora).tm_mday
             bot = app.bot
 
-            async def postar(texto):
-                for cid in _chats_grupo():
-                    try:
-                        await bot.send_message(chat_id=cid, text=texto, parse_mode='Markdown')
-                    except Exception:
-                        try:
-                            await bot.send_message(chat_id=cid, text=texto)
-                        except Exception:
-                            pass
-
             if hm in ('12:00', '20:00') and ('dia', dia, hm) not in enviados:
                 enviados.add(('dia', dia, hm))
                 for cid in _chats_grupo():
@@ -452,12 +442,6 @@ async def rotina_loop(app):
                             await bot.send_message(chat_id=cid, text=t, parse_mode='Markdown')
                         except Exception:
                             pass
-
-            if hm in ('03:00', '08:00', '14:00', '19:00') and ('dolar', dia, hm) not in enviados:
-                enviados.add(('dolar', dia, hm))
-                t = await moedas_texto(force=True)
-                if t:
-                    await postar(t)
 
             if hm in ('07:30', '13:30', '19:30') and ('clima', dia, hm) not in enviados:
                 enviados.add(('clima', dia, hm))

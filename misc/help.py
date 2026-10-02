@@ -32,7 +32,7 @@ TOPICS = {
 
 ORDER = ("yt", "kang", "jogar", "d", "pergunta")
 
-FOOTER = "\n\n➕ <b>/dolar</b> cotações • <b>/clima cidade</b> tempo • <b>/pergunta</b> pesquisa"
+FOOTER = "\n\n➕ <b>/clima cidade</b> tempo • <b>/pergunta</b> pesquisa"
 
 
 def _footer(uid):

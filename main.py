@@ -34,7 +34,7 @@ from media.youtube import cmd_yt, youtube_button_handler, YOUTUBE_API_KEY, api_s
 from media.downloader import download_worker, user_flood_map, cookies_status, find_cookies, N_DL_WORKERS, MAX_WORKERS, cookies_doc_handler, _has_impersonate
 from media.autodl import auto_dl
 from rotina import contar_msg, rotina_loop, cmd_backup, limpeza_diaria, cmd_restart, cmd_atualizar, cmd_restaurar
-from utils import cmd_dolar, cmd_clima, cmd_speed, cmd_specs
+from utils import cmd_clima, cmd_speed, cmd_specs
 from misc.gsmarena import cmd_gsm, gsm_callback
 from misc.help import cmd_help, help_callback
 from misc.ask import cmd_pergunta, log_ia_config
@@ -175,7 +175,6 @@ def main():
     app.add_handler(CallbackQueryHandler(callback_lobby, pattern=r"^lb_"))
     app.add_handler(CommandHandler("kang", cmd_kang, block=False))
     app.add_handler(CallbackQueryHandler(callback_kang, pattern=r"^kg_"))
-    app.add_handler(CommandHandler("dolar", cmd_dolar, block=False))
     app.add_handler(CommandHandler("clima", cmd_clima, block=False))
     app.add_handler(CommandHandler("speed", cmd_speed, block=False))
     app.add_handler(CommandHandler("specs", cmd_specs))

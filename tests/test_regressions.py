@@ -599,7 +599,7 @@ class HandlerTests(unittest.TestCase):
                 patch.object(Application, "run_polling", lambda app, **kw: captured.append(app)):
             main.main()
         handlers = {h.callback.__name__: h for h in captured[0].handlers[0]}
-        for name in ("cmd_yt", "cmd_kang", "cmd_gsm", "cmd_speed", "auto_dl", "cmd_dolar", "cmd_clima", "cmd_logs", "cmd_pergunta"):
+        for name in ("cmd_yt", "cmd_kang", "cmd_gsm", "cmd_speed", "auto_dl", "cmd_clima", "cmd_logs", "cmd_pergunta"):
             self.assertFalse(handlers[name].block, name)
         self.assertEqual(handlers["cmd_pergunta"].commands, frozenset(("pergunta",)))
         self.assertTrue(handlers["callback_damas"].block)
