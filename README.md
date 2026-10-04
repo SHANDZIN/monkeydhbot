@@ -69,6 +69,15 @@ O Muse Spark Contributor Free está listado como gratuito por tempo limitado, se
 
 Preencha a chave escolhida no `.env` da VM, sem `#` no início da linha, e use `/reiniciar` depois de atualizar o código. Não coloque a chave no README nem no Git. O `/logs` mostra o provedor e o modelo carregados na inicialização. Falhas de IA informam a causa na resposta e registram detalhes sem credenciais para o relatório privado.
 
+
+### Packs de figurinhas
+
+O `/kang` salva apenas nos packs vinculados ao ID de quem chamou o comando. Copiar uma figurinha de outro pack não concede acesso a ele.
+
+Para recuperar um pack antigo que não aparece no painel, o dono configurado em `OWNER_ID` pode usar `/kang vincular nome_do_pack`. Para confirmar o pack de outra pessoa, use `/kang vincular nome_do_pack ID_do_dono`. Essa vinculação é uma confirmação administrativa: confira o proprietário antes de executá-la. O nome é a parte depois de `https://t.me/addstickers/`.
+
+Somente packs criados por este bot podem ser vinculados. Packs antigos com nome baseado no ID numérico são recuperados automaticamente; nomes por `@username` precisam da confirmação acima. Preserve `media/kang.db` nos backups, pois ele guarda os vínculos de propriedade.
+
 ### Cookies do YouTube
 
 Como dono, envie um arquivo `cookies.txt` no formato Netscape no privado do bot. Ele substitui os cookies anteriores e é usado apenas no YouTube. O Instagram é acessado sem login.

@@ -7,6 +7,7 @@ import asyncio
 import sqlite3
 import tempfile
 import subprocess
+from contextlib import closing
 from PIL import Image, ImageOps
 
 from telegram import (
@@ -16,6 +17,7 @@ from telegram import (
     InlineKeyboardMarkup
 )
 from telegram.ext import ContextTypes
+from utils import owner_id
 
 DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kang.db")
 logger = logging.getLogger(__name__)
@@ -61,6 +63,22 @@ def init_db():
             cur.execute("ALTER TABLE packs ADD COLUMN is_default INTEGER DEFAULT 0")
     except Exception:
         pass
+    # A tabela antiga podia memorizar um pack alheio depois de /kang.
+    # Só vínculos com propriedade comprovada entram nesta tabela.
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS pack_owners (
+            pack_name TEXT PRIMARY KEY COLLATE NOCASE,
+            user_id INTEGER NOT NULL
+        )
+    """)
+    for uid, kind, name in cur.execute(
+            "SELECT user_id, pack_type, pack_name FROM packs").fetchall():
+        if not isinstance(uid, int) or uid <= 0 or kind not in ("static", "video") or not isinstance(name, str):
+            continue
+        prefix = "v" if kind == "video" else "a"
+        # Nomes legados por ID são imutáveis; @username pode mudar de dono.
+        if re.fullmatch(rf"{prefix}_(?:\d+_)?{uid}_by_[A-Za-z0-9_]+", name):
+            cur.execute("INSERT OR IGNORE INTO pack_owners VALUES (?, ?)", (name, uid))
     conn.commit()
     conn.close()
 
@@ -69,9 +87,9 @@ def get_active_pack(user_id: int, pack_type: str):
     conn = sqlite3.connect(DB_PATH, timeout=15)
     cur = conn.cursor()
     cur.execute("""
-        SELECT pack_name, sticker_count
-        FROM packs
-        WHERE user_id=? AND pack_type=?
+        SELECT p.pack_name, p.sticker_count
+        FROM packs p JOIN pack_owners o ON o.pack_name=p.pack_name AND o.user_id=p.user_id
+        WHERE p.user_id=? AND p.pack_type=?
         ORDER BY sticker_count DESC
         LIMIT 1
     """, (user_id, pack_type))
@@ -81,6 +99,8 @@ def get_active_pack(user_id: int, pack_type: str):
 
 
 def save_pack(user_id: int, pack_type: str, pack_name: str, count: int):
+    if not _owns_pack(user_id, pack_name):
+        raise PermissionError("Pack não pertence a este usuário.")
     conn = sqlite3.connect(DB_PATH, timeout=15)
     cur = conn.cursor()
     cur.execute("""
@@ -90,6 +110,25 @@ def save_pack(user_id: int, pack_type: str, pack_name: str, count: int):
     """, (user_id, pack_type, pack_name, count))
     conn.commit()
     conn.close()
+
+
+def _owns_pack(user_id, pack_name):
+    with closing(sqlite3.connect(DB_PATH, timeout=15)) as conn:
+        row = conn.execute("SELECT user_id FROM pack_owners WHERE pack_name=?",
+                           (pack_name,)).fetchone()
+    return bool(row and row[0] == user_id)
+
+
+def _register_owned_pack(user_id, pack_type, pack_name, count):
+    """Só chamar após criar o pack, comprovar nome por ID ou vinculação administrativa."""
+    with closing(sqlite3.connect(DB_PATH, timeout=15)) as conn, conn:
+        conn.execute("INSERT OR IGNORE INTO pack_owners VALUES (?, ?)", (pack_name, user_id))
+        row = conn.execute("SELECT user_id FROM pack_owners WHERE pack_name=?", (pack_name,)).fetchone()
+        if row[0] != user_id:
+            raise PermissionError("Pack já vinculado a outro usuário.")
+        conn.execute(
+            "INSERT OR REPLACE INTO packs (user_id, pack_type, pack_name, sticker_count) VALUES (?, ?, ?, ?)",
+            (user_id, pack_type, pack_name, count))
 
 
 def resize_static(raw: bytes) -> bytes:
@@ -255,7 +294,7 @@ def _set_matches_type(s, pack_type: str):
 
 
 def _pack_candidates(user, me, pack_type: str):
-    """Nomes p/ sondar: base por username, cadeia legada por id, resto por username.
+    """Nomes para criação e packs registrados; o nome sozinho não autoriza gravação.
 
     Packs novos usam username, nunca id. Nomes com id só reaproveitam
     packs antigos (db perdido). A ordem deixa o caso comum em 1-2 consultas.
@@ -303,7 +342,7 @@ def _remember_pending(chat_id, msg_id, payload):
 
 
 async def _sync_user_packs(bot, user, me, pack_type: str, src=None):
-    """Valida o db (apaga linhas mortas) e redescobre packs se não sobrar nada."""
+    """Valida vínculos seguros; só redescobre nomes legados por ID, nunca pelo sticker de origem."""
     rows = [n for t, n, _c in list_packs(user.id) if t == pack_type]
 
     async def _check(name):
@@ -318,30 +357,17 @@ async def _sync_user_packs(bot, user, me, pack_type: str, src=None):
             return None
         return (name, len(sts))
 
-    async def _with_source(packs):
-
-
-        if src and all(name != src for name, _count in packs):
-            source = await _check(src)
-            if source and source[1] < 120:
-                packs.append(source)
-        return packs
-
     valid = []
     if rows:
         checked = await asyncio.gather(*[_check(n) for n in rows], return_exceptions=True)
         valid = [c for c in checked if isinstance(c, tuple)]
 
     if valid:
-        return await _with_source(valid)
+        return valid
 
 
-    uname = _clean_username(getattr(user, "username", None))
     prefix = "v" if pack_type == "video" else "a"
     probes = []
-    if uname:
-        probes.append(_fit_pack_name(prefix, uname, me.username))
-        probes += [_fit_pack_name(prefix, uname, me.username, i) for i in range(10)]
     probes.append(f"{prefix}_{user.id}_by_{me.username}")
     probes += [f"{prefix}_{i}_{user.id}_by_{me.username}" for i in range(10)]
     seen = set()
@@ -365,12 +391,13 @@ async def _sync_user_packs(bot, user, me, pack_type: str, src=None):
 
     found = await asyncio.gather(*[_probe(p) for p in uniq], return_exceptions=True)
     out = [f for f in found if isinstance(f, tuple)]
-    return await _with_source(out)
+    for name, count in out:
+        _register_owned_pack(user.id, pack_type, name, count)
+    return out
 
 
 async def _sticker_no_set(bot, set_name, file_unique_id):
-    """Confere se a figurinha já está no pack (evita vincular pack alheio
-    como seu e evita duplicar a sua própria)."""
+    """Evita duplicatas em um pack cuja propriedade já foi verificada."""
     if not set_name or not file_unique_id:
         return False
     try:
@@ -422,6 +449,8 @@ async def _steal_loop(bot, user, me, pack_type: str, title, emoji, mk, extra_fir
                 raise
 
     async def _add_with_fallback(name):
+        if not _owns_pack(user.id, name):
+            raise PermissionError("Pack não pertence a este usuário.")
         try:
             await _com_retry(lambda: bot.add_sticker_to_set(
                 user_id=user.id, name=name, sticker=mk(emoji)))
@@ -456,6 +485,8 @@ async def _steal_loop(bot, user, me, pack_type: str, title, emoji, mk, extra_fir
             continue
         if not _set_matches_type(s, pack_type):
             continue
+        if not _owns_pack(user.id, pack_name):
+            continue
         try:
             await _add_with_fallback(pack_name)
         except Exception as e:
@@ -474,7 +505,7 @@ async def _steal_loop(bot, user, me, pack_type: str, title, emoji, mk, extra_fir
     if first_free is not None:
         try:
             await _create_with_fallback(first_free)
-            save_pack(user.id, pack_type, first_free, 1)
+            _register_owned_pack(user.id, pack_type, first_free, 1)
             return first_free
         except Exception as e2:
             if not (_is_occupied_error(e2) or _is_not_found_error(e2)
@@ -527,7 +558,7 @@ async def _create_new(bot, user, me, pack_type: str, emoji, mk):
                     or _is_full_error(e)):
                 continue
             raise
-        save_pack(user.id, pack_type, name, 1)
+        _register_owned_pack(user.id, pack_type, name, 1)
         return name
     return None
 
@@ -541,6 +572,9 @@ async def cmd_kang(update: Update, context: ContextTypes.DEFAULT_TYPE):
     bot = context.bot
 
     if not msg:
+        return
+    if context.args and context.args[0].lower() == "vincular":
+        await _cmd_vincular(msg, context)
         return
     if not msg.reply_to_message:
         await msg.reply_text("❌ Responda uma figurinha, foto, gif ou vídeo com /kang")
@@ -710,9 +744,8 @@ async def cmd_kang(update: Update, context: ContextTypes.DEFAULT_TYPE):
             tipo0 = "animado" if pack_type == "video" else "estático"
             await status.edit_text(
                 f"📦 Não achei nenhum pack seu de sticker {tipo0}.\n\n"
-                f"Se você tem pack com nome personalizado, roube uma figurinha "
-                f"<b>dele</b> uma vez que eu memorizo. 🙂\n"
-                f"Ou toque abaixo p/ eu criar um novo:",
+                f"Para recuperar um pack antigo, peça ao dono do bot para vinculá-lo ao seu ID.\n"
+                f"Ou toque abaixo para criar um novo:",
                 parse_mode="HTML",
                 reply_markup=_menu_kang([], "", so_criar=True))
             return
@@ -768,11 +801,51 @@ def list_packs(user_id: int):
     conn = sqlite3.connect(DB_PATH, timeout=15)
     try:
         return conn.execute(
-            "SELECT pack_type, pack_name, sticker_count FROM packs "
-            "WHERE user_id=? ORDER BY pack_type, sticker_count DESC",
+            "SELECT p.pack_type, p.pack_name, p.sticker_count FROM packs p "
+            "JOIN pack_owners o ON o.pack_name=p.pack_name AND o.user_id=p.user_id "
+            "WHERE p.user_id=? ORDER BY p.pack_type, p.sticker_count DESC",
             (user_id,)).fetchall()
     finally:
         conn.close()
+
+
+async def _cmd_vincular(msg, context):
+    """Recuperação de packs antigos por confirmação explícita do administrador."""
+    admin = owner_id()
+    user = msg.from_user
+    if not admin or not user or user.id != admin or getattr(msg, "sender_chat", None):
+        await msg.reply_text("❌ Só o dono do bot pode vincular packs antigos.")
+        return
+    args = context.args
+    if len(args) not in (2, 3):
+        await msg.reply_text("Use /kang vincular nome_do_pack [ID_do_dono]. Sem ID, vincula a você.")
+        return
+    name = args[1]
+    try:
+        uid = int(args[2]) if len(args) == 3 else user.id
+        if uid <= 0 or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,63}", name):
+            raise ValueError
+    except ValueError:
+        await msg.reply_text("❌ Nome do pack ou ID inválido.")
+        return
+    try:
+        me = await context.bot.get_me()
+        if not name.lower().endswith("_by_" + me.username.lower()):
+            await msg.reply_text("❌ Só é possível vincular packs criados por este bot.")
+            return
+        pack = await context.bot.get_sticker_set(name)
+        stickers = getattr(pack, "stickers", None) or []
+        if not stickers or getattr(stickers[0], "is_animated", False):
+            await msg.reply_text("❌ Pack vazio ou formato não suportado.")
+            return
+        kind = "video" if getattr(stickers[0], "is_video", False) else "static"
+        _register_owned_pack(uid, kind, name, len(stickers))
+        await msg.reply_text(f"✅ Pack vinculado ao usuário {uid}. Use /kang novamente.")
+    except PermissionError:
+        await msg.reply_text("❌ Esse pack já está vinculado a outro usuário.")
+    except Exception:
+        logger.exception("Falha ao vincular pack antigo")
+        await msg.reply_text("❌ Não consegui verificar e vincular esse pack.")
 
 
 async def callback_kang(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -830,6 +903,14 @@ async def callback_kang(update: Update, context: ContextTypes.DEFAULT_TYPE):
         pending_kang.pop(key, None)
         try:
             await query.answer("Opção expirada — mande /kang de novo.", show_alert=True)
+        except Exception:
+            pass
+        return
+    if idx is not None and not _owns_pack(query.from_user.id, packs[idx][0]):
+        pending_kang.pop(key, None)
+        await query.answer("Esse pack não está vinculado a você. Mande /kang novamente.", show_alert=True)
+        try:
+            await query.edit_message_text("❌ Pack não autorizado. Use /kang novamente.")
         except Exception:
             pass
         return
