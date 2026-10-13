@@ -17,6 +17,7 @@ from telegram import (
     InlineKeyboardMarkup
 )
 from telegram.ext import ContextTypes
+from telegram.error import BadRequest, NetworkError
 from utils import owner_id
 
 DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kang.db")
@@ -349,6 +350,8 @@ async def _sync_user_packs(bot, user, me, pack_type: str, src=None):
         try:
             s = await bot.get_sticker_set(name)
         except Exception as e:
+            if isinstance(e, NetworkError) and not isinstance(e, BadRequest):
+                raise
             if _is_not_found_error(e):
                 del_pack(user.id, pack_type, name)
             return None
@@ -360,6 +363,9 @@ async def _sync_user_packs(bot, user, me, pack_type: str, src=None):
     valid = []
     if rows:
         checked = await asyncio.gather(*[_check(n) for n in rows], return_exceptions=True)
+        for result in checked:
+            if isinstance(result, NetworkError) and not isinstance(result, BadRequest):
+                raise result
         valid = [c for c in checked if isinstance(c, tuple)]
 
     if valid:
@@ -380,6 +386,10 @@ async def _sync_user_packs(bot, user, me, pack_type: str, src=None):
     async def _probe(name):
         try:
             s = await bot.get_sticker_set(name)
+        except NetworkError as e:
+            if not isinstance(e, BadRequest):
+                raise
+            return None
         except Exception:
             return None
         sts = getattr(s, "stickers", None) or []
@@ -390,6 +400,9 @@ async def _sync_user_packs(bot, user, me, pack_type: str, src=None):
         return (name, len(sts))
 
     found = await asyncio.gather(*[_probe(p) for p in uniq], return_exceptions=True)
+    for result in found:
+        if isinstance(result, NetworkError) and not isinstance(result, BadRequest):
+            raise result
     out = [f for f in found if isinstance(f, tuple)]
     for name, count in out:
         _register_owned_pack(user.id, pack_type, name, count)
@@ -424,11 +437,12 @@ async def _com_retry(coro_fn, tents=3):
         except Exception as e:
             last = e
             low = str(e).lower()
-            if tent < tents - 1 and any(h in low for h in (
+            network = isinstance(e, NetworkError) and not isinstance(e, BadRequest)
+            if tent < tents - 1 and (network or any(h in low for h in (
                     "timed out", "timeout", "timedout", "connection reset",
                     "connection refused", "unexpected eof",
                     "temporary failure", "bad gateway", "gateway timeout",
-                    "service unavailable", "try again")):
+                    "service unavailable", "try again"))):
                 await asyncio.sleep(2 * (tent + 1))
                 continue
             raise
@@ -709,8 +723,16 @@ async def cmd_kang(update: Update, context: ContextTypes.DEFAULT_TYPE):
         fid = getattr(reply.sticker, "file_unique_id", None) if reply.sticker else None
         try:
             valid = await _sync_user_packs(bot, user, me, pack_type, src)
+        except NetworkError as e:
+            if not isinstance(e, BadRequest):
+                logger.warning("Falha de rede ao consultar packs: %s", e)
+                await status.edit_text("❌ Não consegui consultar seus packs no Telegram agora. Tente /kang novamente em alguns instantes.")
+                return
+            raise
         except Exception:
-            valid = []
+            logger.exception("Falha ao consultar packs cadastrados")
+            await status.edit_text("❌ Não consegui consultar seus packs agora. Tente /kang novamente em alguns instantes.")
+            return
         usable = [(n, c) for n, c in valid if c < 120]
 
         def mk(emo):
@@ -742,10 +764,13 @@ async def cmd_kang(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "pack_type": pack_type,
             })
             tipo0 = "animado" if pack_type == "video" else "estático"
+            recovery = (
+                "Para recuperar seu pack antigo, responda a uma figurinha dele com /kang vincular.\n"
+                if user.id == owner_id() else
+                "Para recuperar um pack antigo, peça ao dono do bot para vinculá-lo ao seu ID.\n")
             await status.edit_text(
                 f"📦 Não achei nenhum pack seu de sticker {tipo0}.\n\n"
-                f"Para recuperar um pack antigo, peça ao dono do bot para vinculá-lo ao seu ID.\n"
-                f"Ou toque abaixo para criar um novo:",
+                + recovery + "Ou toque abaixo para criar um novo:",
                 parse_mode="HTML",
                 reply_markup=_menu_kang([], "", so_criar=True))
             return
@@ -817,10 +842,21 @@ async def _cmd_vincular(msg, context):
         await msg.reply_text("❌ Só o dono do bot pode vincular packs antigos.")
         return
     args = context.args
-    if len(args) not in (2, 3):
-        await msg.reply_text("Use /kang vincular nome_do_pack [ID_do_dono]. Sem ID, vincula a você.")
+    if len(args) == 1:
+        reply = getattr(msg, "reply_to_message", None)
+        name = getattr(getattr(reply, "sticker", None), "set_name", None)
+    elif len(args) in (2, 3):
+        name = args[1]
+        link = re.fullmatch(r"https?://t\.me/addstickers/([A-Za-z][A-Za-z0-9_]{0,63})/?", name, re.I)
+        if link:
+            name = link.group(1)
+    else:
+        name = None
+    if not name:
+        await msg.reply_text(
+            "Responda a uma figurinha do seu pack com /kang vincular.\n"
+            "Ou use /kang vincular nome_ou_link_do_pack [ID_do_dono]. Sem ID, vincula a você.")
         return
-    name = args[1]
     try:
         uid = int(args[2]) if len(args) == 3 else user.id
         if uid <= 0 or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,63}", name):

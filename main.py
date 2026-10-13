@@ -6,6 +6,7 @@ import time
 import logging
 
 from telegram import Update
+from telegram.error import BadRequest, NetworkError
 from telegram.ext import (
     ApplicationBuilder,
     CommandHandler,
@@ -119,6 +120,28 @@ async def on_error(update, context):
     if benign:
         return
     error = context.error
+    # O Updater já repete getUpdates automaticamente. Preserve o primeiro
+    # traceback por intervalo e registre as repetições de forma compacta.
+    traceback = error.__traceback__
+    polling = False
+    while traceback is not None:
+        if traceback.tb_frame.f_code.co_name == "polling_action_cb":
+            polling = True
+            break
+        traceback = traceback.tb_next
+    if update is None and polling and isinstance(error, NetworkError) and not isinstance(error, BadRequest):
+        application = getattr(context, "application", None)
+        data = application.bot_data if application is not None else {}
+        service = data.get("_diagnostics")
+        interval = service.interval if service is not None else 300
+        now = time.monotonic()
+        if now < data.get("_next_polling_alert", 0):
+            logger.warning("Falha de conexão ao receber mensagens; Telegram será consultado novamente | %s", error)
+        else:
+            data["_next_polling_alert"] = now + interval
+            logger.error("Falha de conexão ao receber mensagens; reconexão automática em andamento | %s", error,
+                         exc_info=(type(error), error, error.__traceback__))
+        return
     logger.error("Erro não tratado | %s", update_context(update),
                  exc_info=(type(error), error, error.__traceback__))
 

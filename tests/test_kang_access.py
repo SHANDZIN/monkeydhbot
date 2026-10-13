@@ -7,7 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, patch
 
-from telegram.error import BadRequest
+from telegram.error import BadRequest, NetworkError
 
 # O módulo legado inicializa o banco durante o import.
 with tempfile.TemporaryDirectory() as _import_dir:
@@ -197,3 +197,75 @@ class KangAccessTests(unittest.IsolatedAsyncioTestCase):
         result = await kang._sync_user_packs(self.bot, self.other, self.me, "static")
         self.assertEqual(result, [(name, 1)])
         self.assertTrue(kang._owns_pack(20, name))
+
+    async def test_admin_can_restore_pack_by_reply_or_full_link(self):
+        for kind, video in (("static", False), ("video", True)):
+            name = ("v" if video else "a") + "_antigo_by_testbot"
+            self.bot.get_sticker_set.return_value = NS(stickers=[
+                NS(is_video=video, is_animated=False)])
+            for args in (["vincular"], ["vincular", f"https://t.me/addstickers/{name}"]):
+                with self.subTest(kind=kind, args=args), patch.object(kang, "owner_id", return_value=10):
+                    msg = NS(from_user=self.owner, sender_chat=None, reply_text=AsyncMock(),
+                             reply_to_message=NS(sticker=NS(set_name=name)))
+                    await kang.cmd_kang(NS(message=msg), NS(bot=self.bot, args=args))
+                    self.assertTrue(kang._owns_pack(10, name))
+                    self.assertIn((kind, name, 1), kang.list_packs(10))
+        self.assertEqual(kang.list_packs(20), [])
+
+    async def test_non_admin_reply_cannot_adopt_source_pack(self):
+        msg = NS(from_user=self.other, sender_chat=None, reply_text=AsyncMock(),
+                 reply_to_message=NS(sticker=NS(set_name=self.pack)))
+        with patch.object(kang, "owner_id", return_value=10):
+            await kang.cmd_kang(NS(message=msg), NS(bot=self.bot, args=["vincular"]))
+        self.bot.get_sticker_set.assert_not_awaited()
+        self.assertFalse(kang._owns_pack(20, self.pack))
+
+    async def test_binding_without_pack_gives_help_and_does_not_modify_registry(self):
+        msg = NS(from_user=self.owner, sender_chat=None, reply_text=AsyncMock(), reply_to_message=None)
+        with patch.object(kang, "owner_id", return_value=10):
+            await kang.cmd_kang(NS(message=msg), NS(bot=self.bot, args=["vincular"]))
+        self.assertIn("Responda", msg.reply_text.call_args.args[0])
+        self.bot.get_me.assert_not_awaited()
+        self.assertEqual(kang.list_packs(10), [])
+
+    async def test_network_failure_does_not_hide_or_delete_verified_packs(self):
+        kang._register_owned_pack(10, "static", self.pack, 1)
+        self.bot.get_sticker_set.side_effect = NetworkError("httpx.ReadError:")
+        with self.assertRaises(NetworkError):
+            await kang._sync_user_packs(self.bot, self.owner, self.me, "static")
+        self.bot.get_sticker_set.assert_awaited_once_with(self.pack)
+        self.assertEqual(kang.list_packs(10), [("static", self.pack, 1)])
+
+    async def test_network_failure_during_legacy_probes_is_not_an_empty_pack_list(self):
+        self.bot.get_sticker_set.side_effect = NetworkError("httpx.ReadError:")
+        with self.assertRaises(NetworkError):
+            await kang._sync_user_packs(self.bot, self.owner, self.me, "video")
+
+    async def test_empty_network_error_retries_but_invalid_pack_does_not(self):
+        for error, expected in ((NetworkError("httpx.ReadError:"), 2), (BadRequest("STICKERSET_INVALID"), 1)):
+            action = AsyncMock(side_effect=[error, "ok"])
+            with self.subTest(error=type(error).__name__), patch.object(kang.asyncio, "sleep", AsyncMock()):
+                if expected == 2:
+                    self.assertEqual(await kang._com_retry(action), "ok")
+                else:
+                    with self.assertRaises(BadRequest):
+                        await kang._com_retry(action)
+            self.assertEqual(action.await_count, expected)
+
+    async def test_failed_pack_lookup_does_not_offer_new_pack_or_claim_no_packs(self):
+        for error in (NetworkError("httpx.ReadError:"), sqlite3.OperationalError("locked")):
+            status = NS(edit_text=AsyncMock(), chat_id=1, message_id=2)
+            sticker = NS(file_id="file", emoji="😄", set_name=self.pack,
+                         file_unique_id="unique", is_animated=False, is_video=False)
+            msg = NS(from_user=self.owner, reply_to_message=NS(sticker=sticker),
+                     reply_text=AsyncMock(return_value=status))
+            self.bot.get_file = AsyncMock(return_value=NS(download_as_bytearray=AsyncMock(return_value=b"image")))
+            with self.subTest(error=type(error).__name__), \
+                    patch.object(kang, "resize_static", return_value=b"sticker"), \
+                    patch.object(kang, "_sync_user_packs", AsyncMock(side_effect=error)):
+                await kang.cmd_kang(NS(message=msg), NS(bot=self.bot, args=[]))
+            self.assertIn("Não consegui consultar", status.edit_text.call_args.args[0])
+            self.assertNotIn("Não achei", status.edit_text.call_args.args[0])
+            self.assertNotIn("reply_markup", status.edit_text.call_args.kwargs)
+            self.assertEqual(kang.pending_kang, {})
+            self.bot.create_new_sticker_set.assert_not_awaited()

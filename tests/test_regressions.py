@@ -13,7 +13,7 @@ from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, Mock, patch
 
 from PIL import Image
-from telegram.error import RetryAfter
+from telegram.error import BadRequest, NetworkError, RetryAfter
 from games import damas, velha, forca, minas
 from media import autodl, downloader as dl, fastpath
 with patch("dotenv.load_dotenv", return_value=False):
@@ -109,6 +109,58 @@ class FastPathTests(unittest.IsolatedAsyncioTestCase):
 
 
 class DownloadRetryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_ip_block_stops_repeating_extraction_and_identifies_the_site(self):
+        for mode in ("audio", "video"):
+            extract = AsyncMock(side_effect=RuntimeError("[TikTok] Your IP address is blocked from accessing this post"))
+            stop = Mock()
+            with self.subTest(mode=mode), \
+                    patch.object(dl, "base_ydl_opts", side_effect=lambda extra=None: dict(extra or {})), \
+                    patch.object(dl, "_extract_info_async", extract), \
+                    patch.object(dl, "pode_usar_cookies", return_value=False), \
+                    patch.object(dl, "has_aria2c", return_value=False), \
+                    patch.object(dl.asyncio, "sleep", AsyncMock()), \
+                    patch.object(dl, "edit_status", AsyncMock()) as status:
+                await dl._process_download(NS(effective_chat=NS(id=1)), NS(),
+                                           "https://www.tiktok.com/@user/video/123", NS(), mode, "720", "test", stop)
+            extract.assert_awaited_once()
+            self.assertIn("TikTok bloqueou o IP", status.call_args.args[1])
+            self.assertNotIn("YouTube", status.call_args.args[1])
+            stop.assert_called_once()
+
+    async def test_failed_instagram_photo_fallback_preserves_the_access_error(self):
+        with patch.object(dl, "base_ydl_opts", side_effect=lambda extra=None: dict(extra or {})), \
+                patch.object(dl, "_extract_info_async", AsyncMock(side_effect=RuntimeError("Instagram sent an empty media response"))), \
+                patch.object(dl, "pode_usar_cookies", return_value=False), \
+                patch.object(dl, "fetch_post_images", AsyncMock(return_value=[])), \
+                patch.object(dl.asyncio, "sleep", AsyncMock()), \
+                patch.object(dl, "edit_status", AsyncMock()) as status:
+            await dl._process_download(NS(effective_chat=NS(id=1)), NS(),
+                                       "https://instagram.com/p/ABC", NS(), "video", "720", "test", Mock())
+        text = status.call_args.args[1]
+        self.assertIn("Instagram não liberou", text)
+        self.assertIn("pode ocorrer", text)
+        self.assertNotIn("Esse post exige login", text)
+
+    async def test_blank_read_error_is_retried_but_bad_request_is_not(self):
+        for error, calls in ((NetworkError("httpx.ReadError:"), 2), (BadRequest("wrong file"), 1)):
+            send = AsyncMock(side_effect=[error, "sent"])
+            with self.subTest(error=type(error).__name__), \
+                    patch.object(dl, "wait_for_send_slot", AsyncMock()), \
+                    patch.object(dl.asyncio, "sleep", AsyncMock()):
+                if calls == 2:
+                    self.assertEqual(await dl.send_with_retry(send, 1, retries=1), "sent")
+                else:
+                    with self.assertRaises(BadRequest):
+                        await dl.send_with_retry(send, 1, retries=1)
+            self.assertEqual(send.await_count, calls)
+
+    def test_authentication_messages_do_not_confuse_platforms(self):
+        msg = dl._download_error_message("https://www.youtube.com/watch?v=abcdefghijk", "Sign in to confirm you're not a bot")
+        self.assertIn("cookies.txt", msg)
+        self.assertIn("YouTube", msg)
+        msg = dl._download_error_message("https://x.com/user/status/123", "Login required; use cookies")
+        self.assertNotIn("YouTube", msg)
+
     async def test_instagram_never_receives_cookiefile_on_retry(self):
         extract = AsyncMock(side_effect=RuntimeError("extraction failed"))
         with patch.object(dl, "base_ydl_opts", side_effect=lambda extra=None: {
@@ -607,6 +659,39 @@ class HandlerTests(unittest.TestCase):
 
 
 class ErrorHandlerIntegrationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_polling_connection_failures_are_grouped_without_hiding_other_errors(self):
+        from diagnostics import Diagnostics
+        with patch("dotenv.load_dotenv", return_value=False):
+            import main
+        with tempfile.TemporaryDirectory() as td:
+            service = Diagnostics(td, owner=1).install(capture=False, console=io.StringIO())
+            try:
+                data = {"_diagnostics": service}
+                async def polling_action_cb(error):
+                    raise error
+                async def report(error, now, update=None):
+                    try:
+                        await polling_action_cb(error)
+                    except Exception as caught:
+                        with patch.object(main, "time", NS(monotonic=lambda: now)):
+                            await main.on_error(update, NS(error=caught, application=NS(bot_data=data)))
+                await report(NetworkError("httpx.ReadError:"), 100)
+                await report(NetworkError("httpx.ReadError:"), 200)
+                self.assertEqual(service.pending_count, 1)
+                self.assertIn("reconexão automática", service.report().decode())
+                await report(NetworkError("httpx.ReadError:"), 401)
+                self.assertEqual(service.pending_count, 2)
+                await report(BadRequest("invalid API parameters"), 402)
+                await report(RuntimeError("processing failure"), 403)
+                await report(NetworkError("httpx.ReadError:"), 404, NS(update_id=1))
+                self.assertEqual(service.pending_count, 5)
+                # Sem origem no polling, uma falha de tarefa continua sendo reportada.
+                await main.on_error(None, NS(error=NetworkError("background task network error"),
+                                             application=NS(bot_data=data)))
+                self.assertEqual(service.pending_count, 6)
+            finally:
+                service.close()
+
     async def test_application_errors_feed_private_diagnostics_without_message_contents(self):
         from diagnostics import Diagnostics
         from telegram.error import BadRequest

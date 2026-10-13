@@ -13,6 +13,7 @@ import httpx
 import tempfile
 from urllib.parse import urlparse
 import yt_dlp
+from telegram.error import BadRequest, NetworkError
 import subprocess
 import threading as _th
 import concurrent.futures
@@ -116,11 +117,38 @@ _TRANSIENT_HINTS = (
 
 
 def _is_transient(err) -> bool:
+    # NetworkError pode chegar como "httpx.ReadError:" sem texto adicional.
+    # BadRequest herda NetworkError, mas é uma rejeição definitiva da API.
+    if isinstance(err, BadRequest):
+        return False
+    if isinstance(err, (NetworkError, httpx.TransportError)):
+        return True
     try:
         msg = str(err).lower()
     except Exception:
         return False
     return any(h in msg for h in _TRANSIENT_HINTS)
+
+
+def _download_error_message(url, error):
+    low = str(error or "").lower()
+    site = platform(url)
+    if "ip address is blocked" in low:
+        label = {"tiktok": "TikTok", "instagram": "Instagram", "facebook": "Facebook", "x": "X"}.get(site, "O site")
+        return (f"❌ {label} bloqueou o IP do servidor para esse conteúdo.\n"
+                "Não consegui baixar por essa conexão. Tente novamente mais tarde.")
+    if site == "instagram" and any(h in low for h in (
+            "empty media response", "video info extraction failed", "http error 400",
+            "login", "rate-limit", "redirected")):
+        return ("❌ O Instagram não liberou a mídia desse post para o bot.\n"
+                "Isso pode ocorrer por restrição do post ou bloqueio temporário de acesso. "
+                "O bot acessa o Instagram sem login. Tente novamente mais tarde.")
+    if is_youtube_url(url) and any(h in low for h in ("sign in", "login", "cookies", "not a bot")):
+        return ("❌ O YouTube pediu confirmação de acesso.\n"
+                "O dono do bot pode atualizar os cookies do YouTube enviando cookies.txt no privado do bot.")
+    if site and any(h in low for h in ("sign in", "login", "cookies", "not a bot")):
+        return "❌ Esse site exige autenticação ou restringiu o acesso do servidor a essa publicação."
+    return None
 
 
 async def _chat_action_loop(bot, chat_id, action):
@@ -754,7 +782,7 @@ def _collect_photo_urls(info, limit=10):
     return urls
 
 
-async def _send_post_photos(context, chat_id, status_msg, title, url, urls, stop_action):
+async def _send_post_photos(context, chat_id, status_msg, title, url, urls, stop_action, failure_reason=None):
     """Baixa e valida fotos, convertendo formatos para JPEG antes do Telegram."""
     from telegram import InputFile, InputMediaPhoto
     from contextlib import ExitStack
@@ -762,8 +790,11 @@ async def _send_post_photos(context, chat_id, status_msg, title, url, urls, stop
     if not urls:
         urls = await fetch_post_images(url)
     if not urls:
+        reason = _download_error_message(url, failure_reason) if failure_reason else None
+        if failure_reason:
+            logger.error("Mídia social não acessível | motivo=%s", failure_reason)
         await edit_status(status_msg,
-            "❌ Não encontrei fotos ou vídeos públicos acessíveis nesse link.\n"
+            reason or "❌ Não encontrei fotos ou vídeos públicos acessíveis nesse link.\n"
             "O post pode não ter mídia ou estar restrito/indisponível.")
         stop_action()
         return
@@ -1039,6 +1070,15 @@ async def _process_download(update, context, url, status_msg, mode, resolution,
 
         async def _fail(last_err):
             logger.error("Download não concluído | modo=%s | motivo=%s", mode, last_err)
+            specific = _download_error_message(url, last_err)
+            if specific:
+                try:
+                    await edit_status(status_msg, specific)
+                except Exception:
+                    pass
+                finally:
+                    stop_action()
+                return
             msg = "❌ Falha no download."
             low = (last_err or "").lower()
             if "instagram" in low and ("video info extraction failed" in low
@@ -1065,7 +1105,7 @@ async def _process_download(update, context, url, status_msg, mode, resolution,
                             "O bot usa cookies apenas no YouTube.")
 
 
-            elif "sign in" in low or re.search(r"\bbot\b", low) or "login" in low or "cookies" in low:
+            elif is_youtube_url(url) and ("sign in" in low or re.search(r"\bbot\b", low) or "login" in low or "cookies" in low):
                 msg += "\n\n🍪 YouTube pediu login. Crie/atualize o arquivo `cookies.txt` (exporte do navegador logado) e tente de novo."
             elif "signature" in low or "challenge" in low or "reload" in low or "javascript" in low or "ejs" in low:
                 msg += ("\nFalta o motor JavaScript do yt-dlp (challenge EJS do YouTube)."
@@ -1117,6 +1157,8 @@ async def _process_download(update, context, url, status_msg, mode, resolution,
                         disable_impersonate()
                         print("⚠️ impersonate indisponível — extrações seguem sem ele")
                         continue
+                    if 'ip address is blocked' in last_err.lower():
+                        break
                     await asyncio.sleep(2)
 
             if not info:
@@ -1124,7 +1166,7 @@ async def _process_download(update, context, url, status_msg, mode, resolution,
 
                     await _send_post_photos(
                         context, chat_id, status_msg, title_hint, url, None,
-                        stop_action)
+                        stop_action, failure_reason=last_err)
                     return
                 await _fail(last_err)
                 return
@@ -1206,6 +1248,8 @@ async def _process_download(update, context, url, status_msg, mode, resolution,
             except Exception as e:
                 last_err = str(e)[:500]
                 logger.warning("Download falhou | tentativa=%s", attempt, exc_info=True)
+                if 'ip address is blocked' in last_err.lower():
+                    break
                 if 'impersonate' in last_err.lower():
                     disable_impersonate()
                     ydl_opts.pop('impersonate', None)

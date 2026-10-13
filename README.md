@@ -76,6 +76,8 @@ O `/kang` salva apenas nos packs vinculados ao ID de quem chamou o comando. Copi
 
 Para recuperar um pack antigo que não aparece no painel, o dono configurado em `OWNER_ID` pode usar `/kang vincular nome_do_pack`. Para confirmar o pack de outra pessoa, use `/kang vincular nome_do_pack ID_do_dono`. Essa vinculação é uma confirmação administrativa: confira o proprietário antes de executá-la. O nome é a parte depois de `https://t.me/addstickers/`.
 
+Para recuperar seu próprio pack, o dono também pode responder a uma figurinha dele com `/kang vincular`, ou informar o link completo no lugar do nome. Faça isso uma vez por pack; depois ele volta a aparecer no painel correspondente (estático ou vídeo).
+
 Somente packs criados por este bot podem ser vinculados. Packs antigos com nome baseado no ID numérico são recuperados automaticamente; nomes por `@username` precisam da confirmação acima. Preserve `media/kang.db` nos backups, pois ele guarda os vínculos de propriedade.
 
 ### Cookies do YouTube
