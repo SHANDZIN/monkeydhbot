@@ -74,9 +74,13 @@ Preencha a chave escolhida no `.env` da VM, sem `#` no início da linha, e use `
 
 O `/kang` salva apenas nos packs vinculados ao ID de quem chamou o comando. Copiar uma figurinha de outro pack não concede acesso a ele.
 
+Responda a uma figurinha, foto, GIF ou vídeo com `/kang`, opcionalmente seguido de emojis. O primeiro pack é criado automaticamente. Com um único pack, ou com um pack padrão definido, o bot salva direto; com vários packs e sem padrão, mostra a escolha. Packs podem misturar figurinhas estáticas, animadas `.TGS` e de vídeo `.WEBM`.
+
+No privado, envie `/kang` sem responder a uma mensagem para ver seus packs, escolher ou remover o padrão e criar outro pack. O botão **Criar pack novo** pede a primeira mídia, quando necessário, e depois título e emoji por respostas no chat. É possível ter até 10 packs, com 120 figurinhas por pack. Os packs novos usam o ID numérico do Telegram e funcionam mesmo sem `@username` ou após trocar o nome de usuário.
+
 Para recuperar um pack antigo que não aparece no painel, o dono configurado em `OWNER_ID` pode usar `/kang vincular nome_do_pack`. Para confirmar o pack de outra pessoa, use `/kang vincular nome_do_pack ID_do_dono`. Essa vinculação é uma confirmação administrativa: confira o proprietário antes de executá-la. O nome é a parte depois de `https://t.me/addstickers/`.
 
-Para recuperar seu próprio pack, o dono também pode responder a uma figurinha dele com `/kang vincular`, ou informar o link completo no lugar do nome. Faça isso uma vez por pack; depois ele volta a aparecer no painel correspondente (estático ou vídeo).
+Para recuperar seu próprio pack, o dono também pode responder a uma figurinha dele com `/kang vincular`, ou informar o link completo no lugar do nome. Faça isso uma vez por pack; depois ele volta a aparecer no painel.
 
 Somente packs criados por este bot podem ser vinculados. Packs antigos com nome baseado no ID numérico são recuperados automaticamente; nomes por `@username` precisam da confirmação acima. Preserve `media/kang.db` nos backups, pois ele guarda os vínculos de propriedade.
 

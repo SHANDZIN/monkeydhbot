@@ -12,11 +12,13 @@ TOPICS = {
         "<b>/kang</b> respondendo foto, vídeo, gif, sticker ou arquivo de imagem.\n\n"
         "• Pode passar emoji: <code>/kang 🔥</code>\n"
         "• É preciso ter iniciado o bot no privado com /start (exigência do Telegram)\n"
-        "• Vídeo vira sticker animado (até 256KB)\n"
-        "• Sempre pergunta em qual pack salvar (animado ou não).\n\n"
-        "• Pack com nome personalizado? Roube uma figurinha dele uma vez que o bot memoriza.\n"
-        "• Pack novo só é criado sozinho quando os seus lotam (120).\n"
-        "• Gerenciar/apagar packs é no @Stickers oficial")),
+        "• Aceita stickers estáticos, animados (.TGS) e de vídeo (.WEBM).\n"
+        "• O primeiro pack é criado automaticamente. Com um pack ou um padrão, salva direto.\n"
+        "• Com vários packs e sem padrão, você escolhe pelos botões.\n"
+        "• Envie <b>/kang sem responder nada, no privado</b>, para ver seus packs e definir o padrão.\n"
+        "• O botão <b>Criar pack novo</b> pede título e emoji no chat.\n"
+        "• Cada pessoa usa somente os próprios packs (até 10 packs, 120 figurinhas por pack).\n"
+        "• Para recuperar um pack antigo, o dono do bot pode responder a uma figurinha dele com <code>/kang vincular</code>.")),
     "jogar": ("Games", (
         "<b>/jogar</b> — lobby de jogos no grupo.\n\n"
         "Forca (solo/versus), velha, damas, memória e minado.")),

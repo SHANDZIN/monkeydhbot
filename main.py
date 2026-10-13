@@ -25,7 +25,7 @@ from diagnostics import cmd_logs, configure_logging, update_context
 DIAGNOSTICS = configure_logging(BASE_DIR) if __name__ == "__main__" else None
 logger = logging.getLogger(__name__)
 from games.forca import callback_forca
-from media.kang import cmd_kang, callback_kang
+from media.kang import cmd_kang, callback_kang, kang_creation_reply, KANG_CREATION_REPLIES
 from games.velha import callback_velha
 from games.damas import callback_damas
 from games.memoria import callback_memoria, shutdown_memoria
@@ -196,8 +196,10 @@ def main():
     app.add_handler(CallbackQueryHandler(callback_minas, pattern=r"^mi_"))
     app.add_handler(CommandHandler("jogar", cmd_jogar))
     app.add_handler(CallbackQueryHandler(callback_lobby, pattern=r"^lb_"))
+    app.add_handler(MessageHandler(~filters.COMMAND & KANG_CREATION_REPLIES,
+                                   kang_creation_reply, block=False))
     app.add_handler(CommandHandler("kang", cmd_kang, block=False))
-    app.add_handler(CallbackQueryHandler(callback_kang, pattern=r"^kg_"))
+    app.add_handler(CallbackQueryHandler(callback_kang, pattern=r"^kg_", block=False))
     app.add_handler(CommandHandler("clima", cmd_clima, block=False))
     app.add_handler(CommandHandler("speed", cmd_speed, block=False))
     app.add_handler(CommandHandler("specs", cmd_specs))

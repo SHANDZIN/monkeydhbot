@@ -121,12 +121,10 @@ class KangAccessTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_lower_level_add_refuses_foreign_pack_even_if_telegram_would_accept_it(self):
         kang._register_owned_pack(10, "static", self.pack, 1)
-        with patch.object(kang, "_pack_candidates", return_value=[]), \
-                patch.object(kang, "_create_new", AsyncMock(return_value=None)):
-            result = await kang._steal_loop(
-                self.bot, self.other, self.me, "static", "Title", "😄",
-                lambda emoji: self.sticker, extra_first=[self.pack])
-        self.assertIsNone(result)
+        with self.assertRaises(PermissionError):
+            await kang._save_prepared(self.bot, self.other, self.pack,
+                                      {"pack_type": "static", "file_id": "file", "emoji": "😄"})
+        self.bot.get_sticker_set.assert_not_awaited()
         self.bot.add_sticker_to_set.assert_not_awaited()
 
     async def test_owner_can_still_add_to_verified_pack(self):
@@ -161,8 +159,8 @@ class KangAccessTests(unittest.IsolatedAsyncioTestCase):
                 return NS(stickers=[self.sticker])
             raise BadRequest("Stickerset_invalid")
         self.bot.get_sticker_set.side_effect = get
-        name = await kang._steal_loop(
-            self.bot, self.other, self.me, "static", "Title", "😄", lambda emoji: self.sticker)
+        name = await kang._create_new(
+            self.bot, self.other, self.me, "static", "😄", lambda emoji: self.sticker)
         self.assertNotEqual(name, self.pack)
         self.assertTrue(kang._owns_pack(20, name))
         self.bot.add_sticker_to_set.assert_not_awaited()
@@ -231,14 +229,15 @@ class KangAccessTests(unittest.IsolatedAsyncioTestCase):
     async def test_network_failure_does_not_hide_or_delete_verified_packs(self):
         kang._register_owned_pack(10, "static", self.pack, 1)
         self.bot.get_sticker_set.side_effect = NetworkError("httpx.ReadError:")
-        with self.assertRaises(NetworkError):
+        with self.assertRaises(NetworkError), patch.object(kang.asyncio, "sleep", AsyncMock()):
             await kang._sync_user_packs(self.bot, self.owner, self.me, "static")
-        self.bot.get_sticker_set.assert_awaited_once_with(self.pack)
+        self.assertEqual(self.bot.get_sticker_set.await_count, 3)
+        self.assertTrue(all(c.args[0] == self.pack for c in self.bot.get_sticker_set.call_args_list))
         self.assertEqual(kang.list_packs(10), [("static", self.pack, 1)])
 
     async def test_network_failure_during_legacy_probes_is_not_an_empty_pack_list(self):
         self.bot.get_sticker_set.side_effect = NetworkError("httpx.ReadError:")
-        with self.assertRaises(NetworkError):
+        with self.assertRaises(NetworkError), patch.object(kang.asyncio, "sleep", AsyncMock()):
             await kang._sync_user_packs(self.bot, self.owner, self.me, "video")
 
     async def test_empty_network_error_retries_but_invalid_pack_does_not(self):
