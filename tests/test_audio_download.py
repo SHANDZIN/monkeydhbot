@@ -47,7 +47,9 @@ class AudioDownloadTests(unittest.IsolatedAsyncioTestCase):
                 source.truncate(50 * MB)
             return {"title": "sample", "duration": 3600, "ext": "m4a"}
         def encode(cmd, timeout):
-            self.assertIn("128k", cmd)
+            self.assertEqual(cmd[cmd.index('-q:a') + 1], '0')
+            self.assertNotIn('-b:a', cmd)
+            self.assertIn('libmp3lame', cmd)
             Path(cmd[-1]).write_bytes(b"finished mp3")
         result = await self.run_download(extract, ffmpeg=True, encode=encode)
         result.bot.send_audio.assert_awaited_once()
@@ -73,13 +75,13 @@ class AudioDownloadTests(unittest.IsolatedAsyncioTestCase):
         calls = [0]
         async def extract(_url, opts, download):
             calls[0] += 1
-            ext = "m4a.part" if calls[0] == 1 else "m4a"
+            ext = "mp3.part" if calls[0] == 1 else "mp3"
             Path(opts["outtmpl"].replace("%(ext)s", ext)).write_bytes(b"audio")
-            return {"title": "sample", "ext": "m4a", "duration": 60}
+            return {"title": "sample", "ext": "mp3", "duration": 60}
         result = await self.run_download(extract)
         self.assertEqual(calls[0], 2)
         result.bot.send_audio.assert_awaited_once()
-        self.assertTrue(result.bot.send_audio.call_args.kwargs["audio"].filename.endswith(".m4a"))
+        self.assertTrue(result.bot.send_audio.call_args.kwargs["audio"].filename.endswith(".mp3"))
 
     async def test_size_abort_is_not_retried_as_authentication_failure(self):
         async def extract(*_args, **_kwargs):
@@ -98,21 +100,21 @@ class AudioDownloadTests(unittest.IsolatedAsyncioTestCase):
         result.bot.send_audio.assert_not_awaited()
         self.assertIn("original", result.status.call_args.args[1])
 
-    async def test_compatible_original_is_sent_without_lossy_conversion(self):
+    async def test_existing_mp3_is_sent_without_lossy_conversion(self):
         async def extract(_url, opts, download):
-            Path(opts["outtmpl"].replace("%(ext)s", "m4a")).write_bytes(b"original")
-            return {"title": "sample", "ext": "m4a", "duration": 60}
+            Path(opts["outtmpl"].replace("%(ext)s", "mp3")).write_bytes(b"original")
+            return {"title": "sample", "ext": "mp3", "duration": 60}
         result = await self.run_download(extract, ffmpeg=True)
         result.conversion.assert_not_awaited()
         result.bot.send_audio.assert_awaited_once()
-        self.assertTrue(result.bot.send_audio.call_args.kwargs["audio"].filename.endswith(".m4a"))
+        self.assertTrue(result.bot.send_audio.call_args.kwargs["audio"].filename.endswith(".mp3"))
 
     async def test_local_api_retains_large_audio_upload_budget(self):
         async def extract(_url, opts, download):
-            with Path(opts["outtmpl"].replace("%(ext)s", "m4a")).open("wb") as source:
+            with Path(opts["outtmpl"].replace("%(ext)s", "mp3")).open("wb") as source:
                 source.truncate(50 * MB)
-            return {"title": "sample", "ext": "m4a", "duration": 7200}
-        with patch.object(dl, "MAX_UPLOAD_MB", 1900):
+            return {"title": "sample", "ext": "mp3", "duration": 7200}
+        with patch.object(dl, "MAX_UPLOAD_MB", 1900), patch.object(dl, "USE_LOCAL_API", True):
             self.assertGreaterEqual(dl._audio_source_limit(), 1900 * MB)
             result = await self.run_download(extract, ffmpeg=True)
         result.conversion.assert_not_awaited()
@@ -124,7 +126,8 @@ class AudioDownloadTests(unittest.IsolatedAsyncioTestCase):
                 source.truncate(60 * MB)
             return {"title": "sample", "ext": "m4a", "duration": 7200}
         def encode(cmd, timeout):
-            self.assertIn("128k", cmd)
+            self.assertNotIn('-b:a', cmd)
+            self.assertEqual(cmd[cmd.index('-q:a') + 1], '0')
             with Path(cmd[-1]).open("wb") as output:
                 output.truncate(49 * MB)
         result = await self.run_download(extract, ffmpeg=True, encode=encode)
@@ -151,9 +154,31 @@ class AudioDownloadTests(unittest.IsolatedAsyncioTestCase):
                 return {"title": "synthetic audio", "ext": "wav", "duration": 1}
             result = await self.run_download(extract, ffmpeg=True, encode=real_ffmpeg)
         result.conversion.assert_awaited_once()
-        self.assertIn("128k", result.conversion.call_args.args[0])
+        self.assertEqual(result.conversion.call_args.args[0][result.conversion.call_args.args[0].index('-q:a') + 1], '0')
         result.bot.send_audio.assert_awaited_once()
         self.assertTrue(result.bot.send_audio.call_args.kwargs["audio"].filename.endswith(".mp3"))
+
+    async def test_m4a_always_becomes_mp3_even_when_original_fits(self):
+        async def extract(_url, opts, download):
+            Path(opts['outtmpl'].replace('%(ext)s', 'm4a')).write_bytes(b'original')
+            return {'title': 'sample', 'ext': 'm4a', 'duration': 60}
+        def encode(cmd, timeout):
+            Path(cmd[-1]).write_bytes(b'converted mp3')
+        with patch.object(dl, 'USE_LOCAL_API', True):
+            result = await self.run_download(extract, ffmpeg=True, encode=encode)
+        result.conversion.assert_awaited_once()
+        self.assertTrue(result.bot.send_audio.call_args.kwargs['audio'].filename.endswith('.mp3'))
+
+    async def test_failed_or_missing_encoder_never_sends_other_format(self):
+        async def extract(_url, opts, download):
+            Path(opts['outtmpl'].replace('%(ext)s', 'm4a')).write_bytes(b'original')
+            return {'title': 'sample', 'ext': 'm4a'}
+        for available, encode in ((False, None), (True, RuntimeError('encoder failed')), (True, None)):
+            with self.subTest(available=available, encode=encode):
+                result = await self.run_download(extract, ffmpeg=available, encode=encode)
+                result.bot.send_audio.assert_not_awaited()
+                result.bot.send_document.assert_not_awaited()
+                self.assertIn('MP3', result.status.call_args.args[1])
 
 
 class RangeHandler(BaseHTTPRequestHandler):

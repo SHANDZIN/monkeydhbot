@@ -49,6 +49,14 @@ PYTHONDONTWRITEBYTECODE=1
 
 `DL_WORKERS` controla quantos downloads rodam ao mesmo tempo. `BOT_TMPDIR` define a pasta temporária; o caminho acima usa memória RAM. Em servidores menores, ajuste a concorrência e a pasta conforme os recursos disponíveis.
 
+### Músicas e vídeos
+
+As músicas são enviadas como **MP3**, com título e artista no player do Telegram. Um MP3 já existente é preservado; outros formatos são convertidos com LAME VBR na qualidade 0, sem reduzir o bitrate automaticamente para caber no envio. A conversão para MP3 pode causar perda, pois o formato não é sem perdas. O FFmpeg é instalado pelo instalador normal do projeto.
+
+Com a API local ativa, os vídeos são enviados na resolução escolhida, sem recompressão para diminuir o tamanho. Arquivos que ultrapassem o teto de 1900 MB são recusados. Na API pública, o teto é de 48 MB e vídeos podem ser comprimidos para caber. As figurinhas continuam sendo convertidas para cumprir os limites próprios do Telegram.
+
+Para clima automático, use `/clima auto cidade` ou `/clima off`. Em grupos, apenas administradores e o dono do bot podem alterar essa configuração; `/clima cidade` continua disponível para todos.
+
 ### Pesquisa com IA opcional
 
 Use `/pergunta o que é cromossomos?`. A pesquisa consulta Wikipédia e DuckDuckGo e inclui links das fontes, sem precisar de chave.

@@ -4,7 +4,7 @@ import re
 import time
 import uuid
 import random
-import sqlite3
+from games.scores import register, leaderboard
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
 
@@ -49,28 +49,8 @@ def _vencedor(board):
     return None
 
 
-def _db():
-    conn = sqlite3.connect(DB_VELHA, timeout=15)
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS placar "
-        "(user_id INTEGER PRIMARY KEY, nome TEXT, v INTEGER DEFAULT 0, "
-        "d INTEGER DEFAULT 0, e INTEGER DEFAULT 0)"
-    )
-    return conn
-
-
-def _reg(uid, nome, col):
-    if not uid:
-        return
-    conn = _db()
-    try:
-        conn.execute(
-            "INSERT INTO placar (user_id, nome, v, d, e) VALUES (?,?,0,0,0) "
-            "ON CONFLICT(user_id) DO NOTHING", (uid, nome))
-        conn.execute(f"UPDATE placar SET {col}={col}+1, nome=? WHERE user_id=?", (nome, uid))
-        conn.commit()
-    finally:
-        conn.close()
+def _reg(*results):
+    return register(DB_VELHA, results)
 
 
 def _apos_jogada(g):
@@ -82,16 +62,17 @@ def _apos_jogada(g):
         g['resultado'] = (f"⭕❌ **Jogo da Velha**\n"
                           f"❌ {g['x_nome']}  vs  {g['o_nome']} ⭕\n\n"
                           f"🏆 **{nome_v}** venceu de {MARKS[v]}!")
-        _reg(g['x_id'] if xv else g['o_id'], nome_v, 'v')
-        _reg(g['o_id'] if xv else g['x_id'],
-             g['o_nome'] if xv else g['x_nome'], 'd')
+        saved = _reg((g['x_id'] if xv else g['o_id'], nome_v, 'v'),
+                     (g['o_id'] if xv else g['x_id'], g['o_nome'] if xv else g['x_nome'], 'd'))
+        if saved is False:
+            g['resultado'] += '\n⚠️ Não consegui salvar o placar desta partida.'
     elif ' ' not in g['board']:
         g['status'] = 'over'
         g['resultado'] = (f"⭕❌ **Jogo da Velha**\n"
                           f"❌ {g['x_nome']}  vs  {g['o_nome']} ⭕\n\n"
                            f"🤝 **Empate!** Bom jogo.")
-        _reg(g['x_id'], g['x_nome'], 'e')
-        _reg(g['o_id'], g['o_nome'], 'e')
+        if _reg((g['x_id'], g['x_nome'], 'e'), (g['o_id'], g['o_nome'], 'e')) is False:
+            g['resultado'] += '\n⚠️ Não consegui salvar o placar desta partida.'
     else:
         g['turn'] = 'O' if g['turn'] == 'X' else 'X'
 
@@ -194,12 +175,9 @@ def _iniciar_solo(g):
 
 
 def _texto_placar():
-    conn = _db()
-    try:
-        rows = conn.execute(
-            "SELECT nome, v, e, d FROM placar ORDER BY v DESC, e DESC LIMIT 10").fetchall()
-    finally:
-        conn.close()
+    rows = leaderboard(DB_VELHA)
+    if rows is None:
+        return '⚠️ Não consegui consultar o placar agora. Tente novamente.'
     if not rows:
         return "🏆 **Placar da Velha**\n\nVazio — jogue uma partida!"
     linhas = ["🏆 **Placar da Velha**\n"]
@@ -336,8 +314,8 @@ async def callback_velha(update: Update, context: ContextTypes.DEFAULT_TYPE):
         g['resultado'] = (f"⭕❌ **Jogo da Velha**\n"
                           f"❌ {g['x_nome']}  vs  {g['o_nome']} ⭕\n\n"
                           f"🏳️ **{quitter}** desistiu! **{wnome}** venceu por W.O.! 🏆")
-        _reg(wid, wnome, 'v')
-        _reg(lid, lnome, 'd')
+        if _reg((wid, wnome, 'v'), (lid, lnome, 'd')) is False:
+            g['resultado'] += '\n⚠️ Não consegui salvar o placar desta partida.'
         await query.edit_message_text(_texto(g), reply_markup=_teclado(g, tok), parse_mode='Markdown')
         await query.answer("Você desistiu. 🏳️")
         return

@@ -26,6 +26,7 @@ DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kang.db")
 logger = logging.getLogger(__name__)
 MAX_PACKS = 10
 MAX_STICKERS = 120
+MAX_INPUT_BYTES = 64 * 1024 * 1024
 MENU_TTL = 600
 _user_operations = {}
 
@@ -232,6 +233,7 @@ def video_to_webm(inp: str, out: str):
                 out
             ],
             check=True,
+            timeout=120,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL
         )
@@ -721,8 +723,14 @@ async def cmd_kang(update: Update, context: ContextTypes.DEFAULT_TYPE, *, create
             if not media:
                 await status.edit_text("❌ Responda a uma figurinha, foto, gif, vídeo ou arquivo de imagem.")
                 return
+            if (getattr(media, 'file_size', None) or 0) > MAX_INPUT_BYTES:
+                await status.edit_text("❌ A mídia para criar figurinha precisa ter até 64 MB. Envie um trecho menor.")
+                return
             mime = (getattr(document, "mime_type", None) or "").lower() if document else "video/mp4"
             filename = (getattr(document, "file_name", None) or "").lower() if document else ""
+            if ("tgsticker" in mime or filename.endswith('.tgs')) and (getattr(media, 'file_size', None) or 0) > 64 * 1024:
+                await status.edit_text("❌ A figurinha .TGS precisa ter até 64KB.")
+                return
             tg = await bot.get_file(media.file_id)
             if "tgsticker" in mime or filename.endswith(".tgs"):
                 raw = bytes(await tg.download_as_bytearray())

@@ -1,15 +1,15 @@
 import httpx
-import asyncio
 import os
 import re
 import sqlite3
-import time
+import logging
 from telegram import Update
 from telegram.ext import ContextTypes
 from telegram.helpers import escape_markdown
 
 BASE_UTILS = os.path.dirname(os.path.abspath(__file__))
 DB_CLIMA = os.path.join(BASE_UTILS, "clima.db")
+logger = logging.getLogger(__name__)
 
 
 def _db_clima():
@@ -118,9 +118,23 @@ async def clima_texto(cidade):
 
 
 async def cmd_clima(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.message or not update.effective_user:
+        return
     if not context.args:
         await update.message.reply_text("💡 Use: `/clima São Paulo`")
         return
+    changing = context.args[0].lower() == 'off' or (context.args[0].lower() == 'auto' and len(context.args) > 1)
+    chat = update.effective_chat
+    if changing and chat.type in ('group', 'supergroup') and not _dono(update.effective_user.id):
+        try:
+            member = await context.bot.get_chat_member(chat.id, update.effective_user.id)
+            allowed = member.status in ('administrator', 'creator')
+        except Exception:
+            logger.warning("Não foi possível verificar a administração do grupo", exc_info=True)
+            allowed = False
+        if not allowed:
+            await update.message.reply_text("🔒 Só administradores do grupo podem mudar o clima automático.")
+            return
     if context.args[0].lower() == 'auto':
         if len(context.args) < 2:
             atual = [c for cid, c in clima_chats() if cid == update.effective_chat.id]

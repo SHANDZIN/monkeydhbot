@@ -154,6 +154,7 @@ class LocalApiSetupTests(unittest.TestCase):
     def test_build_failure_cannot_start_migration(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
+            (root / '.local/share/monkeydhbot/local-api').mkdir(parents=True)
             (root / ".env").write_text("BOT_TOKEN=123:secret\nTELEGRAM_API_ID=123\nTELEGRAM_API_HASH=" + "a" * 32)
             with patch.object(setup, "BOT_DIR", root), patch.object(setup.Path, "home", return_value=root), \
                     patch.object(setup, "preflight"), patch.object(setup, "build_server", side_effect=setup.SetupError("build")), \

@@ -5,13 +5,73 @@ import asyncio
 import sqlite3
 import os
 import tempfile
+from functools import wraps
 from telegram import Update
 from telegram.ext import ContextTypes
 from utils import clima_chats, clima_texto, owner_id
+from diagnostics import redact
 
 BASE_ROT = os.path.dirname(os.path.abspath(__file__))
 DB_ROT = os.path.join(BASE_ROT, "rotina.db")
 logger = logging.getLogger(__name__)
+_maintenance_busy = False
+
+
+def _exclusive_maintenance(callback):
+    @wraps(callback)
+    async def guarded(update, context):
+        global _maintenance_busy
+        user = update.effective_user
+        message = getattr(update, 'effective_message', None) or getattr(update, 'message', None)
+        if not user or not message:
+            return
+        owner = owner_id()
+        if not owner or user.id != owner:
+            await message.reply_text("🔒 Somente o dono.")
+            return
+        if _maintenance_busy:
+            await message.reply_text("⏳ Já há uma atualização, reinicialização ou restauração em andamento.")
+            return
+        _maintenance_busy = True
+        try:
+            return await callback(update, context)
+        finally:
+            _maintenance_busy = False
+    return guarded
+
+
+async def _run_command(args, timeout):
+    process = await asyncio.create_subprocess_exec(
+        *args, cwd=BASE_ROT, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+    try:
+        output, _ = await asyncio.wait_for(process.communicate(), timeout)
+    except (asyncio.TimeoutError, asyncio.CancelledError):
+        try:
+            process.kill()
+        except ProcessLookupError:
+            pass
+        await process.communicate()
+        raise
+    return process.returncode, redact(output.decode("utf-8", "replace").strip())
+
+
+async def _restart_process(status, text):
+    import sys
+    import json
+    await asyncio.sleep(1)
+    path = os.path.join(BASE_ROT, ".restart.json")
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=BASE_ROT, delete=False) as target:
+            staged = target.name
+            json.dump({"chat": status.chat_id, "msg": status.message_id, "text": text}, target)
+        try:
+            os.replace(staged, path)
+        finally:
+            if os.path.exists(staged):
+                os.unlink(staged)
+    except OSError:
+        logger.warning("Não foi possível salvar a confirmação do reinício", exc_info=True)
+    os.execv(sys.executable, [sys.executable, os.path.join(BASE_ROT, "main.py")])
 
 def _db():
     conn = sqlite3.connect(DB_ROT, timeout=15)
@@ -99,7 +159,7 @@ def _vacuum(path):
             finally:
                 conn.close()
             return os.path.getsize(path)
-    except Exception as e:
+    except Exception:
         logger.exception("Falha ao compactar banco | arquivo=%s", os.path.basename(path))
     return -1
 
@@ -170,11 +230,8 @@ def _copiar_db(origem, destino, validar=False):
         source.close()
 
 
+@_exclusive_maintenance
 async def cmd_restaurar(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    owner = owner_id()
-    if not update.effective_user or not owner or update.effective_user.id != owner:
-        await update.message.reply_text("🔒 Somente o dono.")
-        return
     msg = update.message
     doc = (msg.reply_to_message and msg.reply_to_message.document) or None
     if not doc or not (doc.file_name or "").endswith(".db"):
@@ -214,7 +271,7 @@ async def limpeza_diaria():
                     conn.commit()
                 finally:
                     conn.close()
-        except Exception as e:
+        except Exception:
             logger.exception("Falha ao expirar cache")
         for p in _db_files():
             sz = _vacuum(p)
@@ -265,7 +322,7 @@ async def _exec_backup(bot, dest):
                         chat_id=dest, document=f, filename=name,
                         caption=f"🗄️ backup {name} ({time.strftime('%Y-%m-%d')})")
             enviados += 1
-        except Exception as e:
+        except Exception:
             logger.exception("Falha no backup | arquivo=%s", name)
     return enviados
 
@@ -297,28 +354,16 @@ async def cmd_backup(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await msg.reply_text("✅ Backup enviado no seu privado.")
 
 
+@_exclusive_maintenance
 async def cmd_restart(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Reinicia o bot (dono). Uso: /atualizar ou git pull + /reiniciar no Telegram."""
-    owner = owner_id()
-    if not update.effective_user or not owner or update.effective_user.id != owner:
-        await update.message.reply_text("🔒 Somente o dono.")
-        return
     m = await update.message.reply_text("🔄 Reiniciando...")
-    await asyncio.sleep(1)
-    import sys
-    import json
-    try:
-        with open(os.path.join(BASE_ROT, ".restart.json"), "w") as f:
-            json.dump({"chat": m.chat_id, "msg": m.message_id,
-                       "text": "✅ Reiniciado com sucesso."}, f)
-    except Exception:
-        pass
-    os.execv(sys.executable, [sys.executable, os.path.join(BASE_ROT, "main.py")])
+    await _restart_process(m, "✅ Reiniciado com sucesso.")
 
 
 def _resumir_pull(log):
     """Resume o git pull: `abc1234 → def5678 (2 arquivos, +24 −10)`."""
-    intervalo, arquivos, ins, dele = "", "", "", ""
+    intervalo, arquivos = "", ""
     m = re.search(r"([0-9a-f]{7})[0-9a-f]*\.\.([0-9a-f]{7})", log)
     if m:
         intervalo = f"{m.group(1)} → {m.group(2)}"
@@ -337,30 +382,20 @@ def _resumir_pull(log):
     return " • ".join(partes) if partes else "código novo baixado"
 
 
+@_exclusive_maintenance
 async def cmd_atualizar(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """git pull + pip install + restart (dono). Repo privado precisa de auth
     não-interativa: chave SSH deploy (recomendado, ver oracle/git-ssh.sh)
     ou credencial salva. Funciona sob systemd (execv mantém o mesmo PID)."""
-    owner = owner_id()
-    if not update.effective_user or not owner or update.effective_user.id != owner:
-        await update.message.reply_text("🔒 Somente o dono.")
-        return
     status = await update.message.reply_text("⬇️ Baixando atualização...")
     try:
-        proc = await asyncio.create_subprocess_exec(
-            "git", "pull", "--ff-only",
-            cwd=BASE_ROT,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT)
         try:
-            out, _ = await asyncio.wait_for(proc.communicate(), timeout=120)
+            code, log = await _run_command(["git", "pull", "--ff-only"], timeout=120)
         except asyncio.TimeoutError:
-            proc.kill()
-            await proc.communicate()
             await status.edit_text("❌ `git pull` travou (120s).")
             return
-        log = out.decode("utf-8", "replace").strip()[-1200:] or "(sem saída)"
-        if proc.returncode != 0:
+        log = log[-1200:] or "(sem saída)"
+        if code != 0:
             low = log.lower()
             if ("permission denied" in low or "could not read" in low
                     or "authentication failed" in low or "repository not found" in low
@@ -383,22 +418,15 @@ async def cmd_atualizar(update: Update, context: ContextTypes.DEFAULT_TYPE):
                                disable_web_page_preview=True)
         try:
             import sys as _sys
-            proc2 = await asyncio.create_subprocess_exec(
-                _sys.executable, "-m", "pip", "install", "--no-cache-dir",
-                "-q", "-r", os.path.join(BASE_ROT, "requirements.txt"),
-                cwd=BASE_ROT,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.STDOUT)
             try:
-                out2, _ = await asyncio.wait_for(proc2.communicate(), timeout=300)
+                code2, log2 = await _run_command([
+                    _sys.executable, "-m", "pip", "install", "--no-cache-dir",
+                    "-q", "-r", os.path.join(BASE_ROT, "requirements.txt")], timeout=300)
             except asyncio.TimeoutError:
-                proc2.kill()
-                await proc2.communicate()
                 await status.edit_text("❌ `pip install` travou (300s). Não reiniciei — versão antiga segue rodando.")
                 return
-            if proc2.returncode != 0:
-                log2 = out2.decode("utf-8", "replace").strip()[-800:]
-                await status.edit_text(f"❌ pip install falhou, não reiniciei:\n{log2}",
+            if code2 != 0:
+                await status.edit_text(f"❌ pip install falhou, não reiniciei:\n{log2[-800:]}",
                                        disable_web_page_preview=True)
                 return
         except Exception as e:
@@ -406,16 +434,7 @@ async def cmd_atualizar(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         await status.edit_text(f"✅ Atualizado: {resumo}\n\n🔄 Reiniciando...",
                                disable_web_page_preview=True)
-        await asyncio.sleep(1)
-        import sys
-        import json
-        try:
-            with open(os.path.join(BASE_ROT, ".restart.json"), "w") as f:
-                json.dump({"chat": status.chat_id, "msg": status.message_id,
-                           "text": "✅ Atualizado e reiniciado com sucesso."}, f)
-        except Exception:
-            pass
-        os.execv(sys.executable, [sys.executable, os.path.join(BASE_ROT, "main.py")])
+        await _restart_process(status, "✅ Atualizado e reiniciado com sucesso.")
     except FileNotFoundError:
         await status.edit_text("❌ git não instalado (`sudo apt install -y git`).")
     except Exception as e:

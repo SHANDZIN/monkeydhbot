@@ -28,6 +28,7 @@ HEADERS = {
 
 
 _searches = {}
+_inflight = set()
 
 
 def _sweep():
@@ -198,6 +199,24 @@ async def cmd_gsm(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not query:
         await update.message.reply_text("💡 Use: `!d s23 ultra`")
         return
+    if len(query) > 120:
+        await update.message.reply_text("Digite um modelo com até 120 caracteres.")
+        return
+    uid = update.effective_user.id
+    if uid in _inflight:
+        await update.message.reply_text("🔍 Sua busca anterior ainda está em andamento.")
+        return
+    if len(_inflight) >= 4:
+        await update.message.reply_text("⏳ Estou consultando outros aparelhos. Tente novamente em instantes.")
+        return
+    _inflight.add(uid)
+    try:
+        await _show_search(update, query)
+    finally:
+        _inflight.discard(uid)
+
+
+async def _show_search(update, query):
     status = await update.message.reply_text("🔍 Buscando no GSMArena...")
     try:
         results = await search_device(query)

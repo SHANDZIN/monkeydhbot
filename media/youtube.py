@@ -13,7 +13,6 @@ from telegram import (
     InputMediaPhoto,
 )
 from telegram.ext import ContextTypes
-from dotenv import load_dotenv
 from media.downloader import (
     base_ydl_opts, md_esc, edit_status, user_flood_map,
     download_queue, active_downloads, cancel_tokens,
@@ -22,7 +21,6 @@ from media.downloader import (
 )
 from media.fastpath import get_cached_kind
 
-load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".env"), override=True)
 YOUTUBE_API_KEY = (os.getenv("YOUTUBE_API_KEY") or "").strip().strip("'\"")
 logger = logging.getLogger(__name__)
 
@@ -295,9 +293,10 @@ async def _remove_download_panel(message):
         logger.warning("Não foi possível remover o painel do YouTube", exc_info=True)
 
 
-async def _download_selection(update, context, query, url, mode, res, title):
+async def _download_selection(update, context, query, url, mode, res, title, session=None):
     """A espera de cache/flood não pode ocupar o processador dos callbacks."""
     queued = False
+    completed = False
     try:
         chat_id = update.effective_chat.id
         cache_resolution = res if mode == 'video' and is_youtube_url(url) else None
@@ -314,6 +313,7 @@ async def _download_selection(update, context, query, url, mode, res, title):
             except Exception:
                 pass  # Cache inválido: baixa de novo.
             else:
+                completed = True
                 await _remove_download_panel(query.message)
                 return
 
@@ -329,6 +329,10 @@ async def _download_selection(update, context, query, url, mode, res, title):
         cancel_tokens[ctok] = {'job': tup, 'owner': query.from_user.id}
         try:
             download_queue.put_nowait(tup)
+        except asyncio.QueueFull:
+            cancel_tokens.pop(ctok, None)
+            await edit_status(status, "⏳ A fila de downloads está cheia. Tente novamente em alguns instantes.")
+            return
         except BaseException:
             cancel_tokens.pop(ctok, None)
             raise
@@ -337,6 +341,8 @@ async def _download_selection(update, context, query, url, mode, res, title):
     finally:
         if not queued:
             active_downloads.discard((url, mode))
+            if not completed and session is not None:
+                session.pop('_submitted', None)
 
 
 async def youtube_button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -386,6 +392,10 @@ async def youtube_button_handler(update: Update, context: ContextTypes.DEFAULT_T
         await query.answer("❌ Acesso negado ou busca expirada. Faça um /yt novo.", show_alert=True)
         return
 
+    if action in ('dl_a', 'dl_v', 'dl_pl') and session.get('_submitted'):
+        await query.answer("Este pedido já foi recebido.")
+        return
+
     if action == "cancel":
         try:
             await query.message.delete()
@@ -412,6 +422,7 @@ async def youtube_button_handler(update: Update, context: ContextTypes.DEFAULT_T
         if not tracks:
             await query.answer("Nada novo — tudo já está na fila.", show_alert=True)
             return
+        session['_submitted'] = True
         try:
             await query.answer(f"📥 Playlist na fila: {len(tracks)} áudios.")
         except Exception:
@@ -426,6 +437,7 @@ async def youtube_button_handler(update: Update, context: ContextTypes.DEFAULT_T
         except Exception:
             summary = None
         queued = 0
+        cached_sent = 0
         for pos, (url, title) in enumerate(tracks, 1):
             fid = get_cached_kind(url, 'audio', None)
             if fid:
@@ -433,6 +445,7 @@ async def youtube_button_handler(update: Update, context: ContextTypes.DEFAULT_T
                     await send_with_retry(
                         lambda fid=fid: query.message.reply_audio(audio=fid),
                         chat_id, "reenvio áudio da playlist")
+                    cached_sent += 1
                     continue
                 except Exception:
                     pass
@@ -456,16 +469,28 @@ async def youtube_button_handler(update: Update, context: ContextTypes.DEFAULT_T
                     raise
                 else:
                     queued += 1
+            except asyncio.QueueFull:
+                active_downloads.discard((url, 'audio'))
+                await edit_status(st if st is not None else summary,
+                                  "⏳ A fila de downloads está cheia. Tente as próximas faixas mais tarde.")
+                break
             except Exception:
                 active_downloads.discard((url, 'audio'))
                 logger.exception("Falha ao enfileirar faixa da playlist")
-        try:
+        if queued or cached_sent:
             await _remove_download_panel(query.message)
-        except Exception:
-            pass
-        if summary is not None and queued == 0:
+        else:
+            session.pop('_submitted', None)
+        if summary is not None:
             try:
-                await edit_status(summary, "✅ Playlist pronta — tudo já estava em cache.")
+                if cached_sent == len(tracks):
+                    text = "✅ Playlist pronta — tudo já estava em cache."
+                else:
+                    text = f"📥 Playlist: {queued} faixas na fila, {cached_sent} enviadas do cache."
+                    remaining = len(tracks) - queued - cached_sent
+                    if remaining:
+                        text += f"\n⏳ {remaining} faixas não entraram na fila. Tente novamente mais tarde."
+                await edit_status(summary, text)
             except Exception:
                 pass
         return
@@ -532,12 +557,14 @@ async def youtube_button_handler(update: Update, context: ContextTypes.DEFAULT_T
                 await query.answer("❌ Resolução inválida.")
                 return
             active_downloads.add((url, mode))
+            session['_submitted'] = True
             try:
                 context.application.create_task(_download_selection(
-                    update, context, query, url, mode, res, item.get('title', 'media')),
+                    update, context, query, url, mode, res, item.get('title', 'media'), session),
                     update=update)
             except Exception:
                 active_downloads.discard((url, mode))
+                session.pop('_submitted', None)
                 raise
 
     except Exception:

@@ -18,10 +18,12 @@ from urllib.parse import urlparse
 
 import httpx
 import yt_dlp
+from settings import telegram_api_config
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(BASE, "media_cache.db")
 CACHE_TTL = 48 * 3600
+USE_LOCAL_API, _, _ = telegram_api_config()
 
 
 def _db():
@@ -58,8 +60,12 @@ def get_cached(url):
 
 
 def _cache_key(url, kind, resolution=None):
-    if kind == "audio" or (kind == "video" and resolution is not None):
-        return json.dumps([url, kind, str(resolution) if resolution is not None else None])
+    if kind == "audio":
+        # Áudios anteriores podiam ser M4A ou MP3 a 128 kbps. Não os reutilize.
+        return json.dumps([url, kind, "mp3-vbr0-v1"])
+    if kind == "video":
+        policy = "original-v1" if USE_LOCAL_API else "cloud-v1"
+        return json.dumps([url, kind, str(resolution) if resolution is not None else None, policy])
     return url
 
 
@@ -86,15 +92,11 @@ def set_cached(url, file_id, kind="video", resolution=None):
 
 
 def get_cached_kind(url, kind, resolution=None):
-    """Separa áudio, vídeo e qualidade; aceita áudios antigos sem migração."""
+    """Separa áudio MP3 atual, vídeo e resolução."""
     key = _cache_key(url, kind, resolution)
     row = get_cached(key)
     if row and row[1] == kind:
         return row[0]
-    if kind == "audio":
-        legacy = get_cached(url)
-        if legacy and legacy[1] == kind:
-            return legacy[0]
     return None
 
 
@@ -121,7 +123,6 @@ def _extract_direct_sync(url, cookiefile=None):
         "no_warnings": True,
         "noplaylist": True,
         "socket_timeout": 10,
-        "nocheckcertificate": True,
         "geo_bypass": True,
         "user_agent": (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -231,6 +232,9 @@ async def try_fast_send(msg, url):
         return await send_with_retry(factory, msg.chat_id, what)
 
     cached = get_cached(url)
+    video_id = get_cached_kind(url, 'video')
+    if not cached or cached[1] not in ('photo', 'photo_album'):
+        cached = (video_id, 'video') if video_id else None
     if cached and cached[1] in ('photo', 'photo_album', 'video'):
         file_id, kind = cached
         try:

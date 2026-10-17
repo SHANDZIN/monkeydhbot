@@ -39,6 +39,7 @@ from utils import cmd_clima, cmd_speed, cmd_specs
 from misc.gsmarena import cmd_gsm, gsm_callback
 from misc.help import cmd_help, help_callback
 from misc.ask import cmd_pergunta, log_ia_config
+from settings import telegram_api_config
 
 warnings.filterwarnings("ignore", message="Tasks created via `Application.create_task`")
 
@@ -57,17 +58,17 @@ async def system_maintenance():
             last_clean = dia
             try:
                 await limpeza_diaria()
-            except Exception as e:
+            except Exception:
                 logger.exception("Falha na limpeza diária")
 
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "🐒 **MonkeyDhBot**\n\n"
+        "🐒 <b>MonkeyDhBot</b>\n\n"
         "Baixo vídeos e músicas, copio figurinhas para o seu pacote, "
-        "mostro fichas de celular e organizo jogos no grupo\\.\n\n"
-        "📖 Envie /help para ver todos os comandos\\.",
-        parse_mode='MarkdownV2'
+        "mostro fichas de celular e organizo jogos no grupo.\n\n"
+        "📖 Envie /help para ver todos os comandos.",
+        parse_mode='HTML'
     )
 
 async def on_startup(app):
@@ -176,9 +177,8 @@ def main():
         .post_shutdown(on_shutdown)
     )
 
-    use_local = os.getenv("USE_LOCAL_API", "false").lower() == "true"
+    use_local, local_url, _ = telegram_api_config()
     if use_local:
-        local_url = os.getenv("LOCAL_API_URL", "http://localhost:8081")
         builder = (
             builder
             .base_url(f"{local_url}/bot")
@@ -203,28 +203,30 @@ def main():
     app.add_handler(CommandHandler("clima", cmd_clima, block=False))
     app.add_handler(CommandHandler("speed", cmd_speed, block=False))
     app.add_handler(CommandHandler("specs", cmd_specs))
-    app.add_handler(CommandHandler("backup", cmd_backup))
+    app.add_handler(CommandHandler("backup", cmd_backup, block=False))
     app.add_handler(CommandHandler("logs", cmd_logs, block=False))
-    app.add_handler(CommandHandler("restaurar", cmd_restaurar))
-    app.add_handler(CommandHandler("reiniciar", cmd_restart))
-    app.add_handler(CommandHandler("atualizar", cmd_atualizar))
+    app.add_handler(CommandHandler("restaurar", cmd_restaurar, block=False))
+    app.add_handler(CommandHandler("reiniciar", cmd_restart, block=False))
+    app.add_handler(CommandHandler("atualizar", cmd_atualizar, block=False))
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CallbackQueryHandler(help_callback, pattern=r"^help_"))
     app.add_handler(CommandHandler("yt", cmd_yt, block=False))
     app.add_handler(CommandHandler("pergunta", cmd_pergunta, block=False))
-    app.add_handler(CallbackQueryHandler(gsm_callback, pattern=r"^gsm_"))
-    app.add_handler(CallbackQueryHandler(youtube_button_handler))
+    app.add_handler(CallbackQueryHandler(gsm_callback, pattern=r"^gsm_", block=False))
+    app.add_handler(CallbackQueryHandler(youtube_button_handler,
+                                        pattern=r"^(?:noop$|(?:nav|back|cancel|ask_v|dl_a|dl_v|dl_pl|ytx):)",
+                                        block=False))
 
 
     app.add_handler(MessageHandler(filters.Regex(r"^!d(\s|$)"), cmd_gsm, block=False))
     app.add_handler(MessageHandler(
-        filters.Document.ALL & filters.ChatType.PRIVATE, cookies_doc_handler))
+        filters.Document.ALL & filters.ChatType.PRIVATE, cookies_doc_handler, block=False))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, auto_dl, block=False))
     app.add_handler(MessageHandler(filters.TEXT, contar_msg), group=1)
 
     app.add_error_handler(on_error)
-    app.run_polling(drop_pending_updates=True)
+    app.run_polling(drop_pending_updates=False)
 
 if __name__ == "__main__":
     try:
@@ -232,7 +234,7 @@ if __name__ == "__main__":
         main()
     except Exception:
         logger.exception("O processo do bot foi encerrado por uma falha")
-        raise SystemExit(1)
+        raise SystemExit(1) from None
     finally:
         if DIAGNOSTICS is not None:
             DIAGNOSTICS.close()

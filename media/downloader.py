@@ -19,6 +19,7 @@ import threading as _th
 import concurrent.futures
 from asyncio import Queue
 from media.social import fetch_post_images, platform, post_kind, UA as _UA_EMBED
+from settings import telegram_api_config
 
 logger = logging.getLogger(__name__)
 
@@ -46,7 +47,7 @@ def find_cookies():
 
 pool_dl = concurrent.futures.ThreadPoolExecutor(max_workers=MAX_WORKERS)
 pool_busca = concurrent.futures.ThreadPoolExecutor(max_workers=4)
-download_queue = Queue()
+download_queue = Queue(maxsize=100)
 active_downloads = set()
 cancel_tokens = {}
 
@@ -54,8 +55,7 @@ user_flood_map = {}
 FLOOD_THRESHOLD = 7
 MAX_BURST = 2
 
-USE_LOCAL_API = os.getenv("USE_LOCAL_API", "false").lower() == "true"
-MAX_UPLOAD_MB = 1900 if USE_LOCAL_API else 48
+USE_LOCAL_API, _, MAX_UPLOAD_MB = telegram_api_config()
 
 
 _SEND_INTERVAL = 0.2
@@ -133,6 +133,9 @@ def _is_transient(err) -> bool:
 def _download_error_message(url, error):
     low = str(error or "").lower()
     site = platform(url)
+    if "audio-conversion" in low:
+        return ("❌ Não consegui preparar a música em MP3.\n"
+                "Confira o FFmpeg do servidor e tente novamente. O erro foi registrado nos logs.")
     if "audio-source-limit" in low or "larger than max-filesize" in low:
         return ("❌ O arquivo original é grande demais para processar neste servidor.\n"
                 "Tente um áudio mais curto.")
@@ -231,6 +234,9 @@ async def cookies_doc_handler(update, context):
     msg = update.message
     if not msg or not msg.document:
         return
+    doc = msg.document
+    if not (doc.file_name or "").lower().endswith(".txt"):
+        return
     try:
         owner = int(os.getenv("OWNER_ID") or os.getenv("ADMIN_ID") or 0)
     except (ValueError, TypeError):
@@ -238,8 +244,8 @@ async def cookies_doc_handler(update, context):
     if not update.effective_user or not owner or update.effective_user.id != owner:
         await msg.reply_text("🔒 Somente o dono pode atualizar o cookies.txt (OWNER_ID no .env).")
         return
-    doc = msg.document
-    if not (doc.file_name or "").lower().endswith(".txt"):
+    if (getattr(doc, 'file_size', None) or 0) > 2 * 1024 * 1024:
+        await msg.reply_text("❌ Grande demais para cookies.txt (máximo 2 MB).")
         return
 
     status = await msg.reply_text("🍪 Validando cookies...")
@@ -329,22 +335,21 @@ def truncate_caption(text, limit=1024):
 
 
 def resize_thumb_file(path, max_side=320, max_kb=190):
-    """Redimensiona thumb p/ spec do Telegram (JPEG ≤320px). Em falha, mantém o original."""
+    """Prepara uma capa JPEG válida; capa inválida não impede o envio da música."""
     try:
-        from PIL import Image
-        img = Image.open(path)
-        img.thumbnail((max_side, max_side))
-        if img.mode in ("RGBA", "LA", "P"):
-            bg = Image.new("RGB", img.size, (0, 0, 0))
-            bg.paste(img, mask=img.split()[-1] if img.mode == "RGBA" else None)
-            img = bg
+        from PIL import Image, ImageOps
+        with Image.open(path) as source:
+            if source.width * source.height > 20_000_000:
+                return None
+            img = ImageOps.exif_transpose(source).convert('RGB')
+            img.thumbnail((max_side, max_side))
         img.save(path, "JPEG", quality=85)
         if os.path.getsize(path) > max_kb * 1024:
             img.save(path, "JPEG", quality=60)
         return path
     except Exception as e:
         print(f"⚠️ thumb resize falhou: {str(e)[:100]}")
-        return path
+        return None
 
 
 def has_aria2c() -> bool:
@@ -506,7 +511,6 @@ def base_ydl_opts(extra=None) -> dict:
     opts = {
         'quiet': True,
         'no_warnings': True,
-        'nocheckcertificate': True,
         'geo_bypass': True,
         'noplaylist': True,
         'retries': 3,
@@ -644,6 +648,64 @@ async def _run_ffmpeg(cmd, timeout):
         raise subprocess.CalledProcessError(process.returncode, cmd, stdout, stderr)
 
 
+class AudioTooLargeError(ValueError):
+    pass
+
+
+async def _prepare_mp3(source, tmpdir, title, info):
+    """Converte uma vez em alta qualidade; MP3 existente nunca é recodificado."""
+    if os.path.splitext(source)[1].lower() == '.mp3':
+        return source
+    if not has_ffmpeg():
+        raise RuntimeError("audio-conversion: FFmpeg não está instalado")
+    output = os.path.join(tmpdir, 'audio.mp3')
+    cmd = ['ffmpeg', '-nostdin', '-y', '-loglevel', 'error', '-i', source,
+           '-map', '0:a:0', '-vn', '-c:a', 'libmp3lame', '-q:a', '0',
+           '-id3v2_version', '3', '-metadata', f'title={title[:200]}']
+    artist = (info or {}).get('artist') or (info or {}).get('uploader')
+    if artist:
+        cmd.extend(['-metadata', f'artist={str(artist)[:200]}'])
+    cmd.append(output)
+    conversion = asyncio.create_task(_run_ffmpeg(cmd, timeout=1800))
+    try:
+        while not conversion.done():
+            await asyncio.wait((conversion,), timeout=0.5)
+            if os.path.isfile(output) and os.path.getsize(output) > MAX_UPLOAD_MB * 1024 * 1024:
+                raise AudioTooLargeError('O MP3 ultrapassou o limite de envio')
+            if not conversion.done() and shutil.disk_usage(tmpdir).free < 64 * 1024 * 1024:
+                raise OSError(28, 'Espaço temporário insuficiente para concluir o MP3')
+        await conversion
+    finally:
+        if not conversion.done():
+            conversion.cancel()
+        await asyncio.gather(conversion, return_exceptions=True)
+    if not os.path.isfile(output) or os.path.getsize(output) == 0:
+        raise RuntimeError("audio-conversion: conversão não produziu um MP3 completo")
+    return output
+
+
+async def _audio_thumbnail(info, tmpdir):
+    url = (info or {}).get('thumbnail')
+    if not isinstance(url, str) or not url.startswith('https://'):
+        return None
+    try:
+        chunks, size = [], 0
+        async with httpx.AsyncClient(timeout=15) as client:
+            async with client.stream('GET', url) as response:
+                response.raise_for_status()
+                async for chunk in response.aiter_bytes():
+                    size += len(chunk)
+                    if size > 3 * 1024 * 1024:
+                        return None
+                    chunks.append(chunk)
+        path = os.path.join(tmpdir, 'cover.jpg')
+        with open(path, 'wb') as target:
+            target.write(b''.join(chunks))
+        return resize_thumb_file(path)
+    except (httpx.HTTPError, OSError):
+        return None  # A capa é opcional; a música deve continuar sendo enviada.
+
+
 class _DownloadLog:
     """Registra abortos por tamanho que o yt-dlp retorna sem lançar exceção."""
     def __init__(self, delegate=None):
@@ -714,6 +776,8 @@ async def _extract_info_async(url, opts, download):
 
 
 async def _comprimir(final_path, tmpdir, duracao):
+    if USE_LOCAL_API:
+        return None
     saida = os.path.join(tmpdir, "compactado.mp4")
     orc_mb = MAX_UPLOAD_MB - 3
     if duracao and duracao > 0:
@@ -1004,7 +1068,7 @@ def _pick_format(info, cap_h, can_merge):
 def _generic_fallback(mode, cap_h, can_merge):
     """Todas as alternativas respeitam a resolução solicitada."""
     if mode == 'audio':
-        return 'bestaudio[ext=m4a]/bestaudio/best'
+        return 'bestaudio/best'
     cap = f'[height<={cap_h}]' if cap_h > 0 else ''
     progressive = f'best{cap}[ext=mp4][acodec!=none]/best{cap}[acodec!=none]'
     if can_merge:
@@ -1017,7 +1081,7 @@ def _fits_budget(est_mb, duration, mode):
     """Cabe direto? Se não, a compressão aceitaria? (mesma regra do _comprimir)"""
     if est_mb <= MAX_UPLOAD_MB:
         return True
-    if mode != 'video':
+    if USE_LOCAL_API or mode != 'video':
         return False
     try:
         dur = float(duration or 0)
@@ -1067,7 +1131,7 @@ async def download_worker():
         data = await download_queue.get()
         try:
             await process_download(*data)
-        except Exception as e:
+        except Exception:
             logger.exception("Falha no worker de download | modo=%s", data[4])
             await edit_status(data[3], "❌ Não consegui concluir o download. Tente novamente.")
         finally:
@@ -1159,8 +1223,6 @@ async def _process_download(update, context, url, status_msg, mode, resolution,
                         "\nNa VM: instale o Deno (`curl -fsSL https://deno.land/install.sh | sudo DENO_INSTALL=/usr/local sh`) e reinicie o bot.")
             elif "private" in low or "unavailable" in low or "not available" in low:
                 msg += "\nVídeo privado/indisponível ou sem formato liberado sem login. Teste com `cookies.txt`."
-            elif "max-filesize" in low or "larger than" in low:
-                msg += f"\nÁudio grande demais (>{MAX_UPLOAD_MB - 5}MB). Tente um vídeo mais curto."
             elif last_err:
                 msg += f"\n`{md_esc(last_err[:200])}`"
             try:
@@ -1174,7 +1236,7 @@ async def _process_download(update, context, url, status_msg, mode, resolution,
         info = None
         t_extract = 0.0
         usar_cookies = False
-        spec = 'bestaudio[ext=m4a]/bestaudio/best'
+        spec = _generic_fallback('audio', 0, can_merge)
 
 
         pode_cookies = pode_usar_cookies(url)
@@ -1257,7 +1319,7 @@ async def _process_download(update, context, url, status_msg, mode, resolution,
 
             if est_mb > MAX_UPLOAD_MB and not _fits_budget(est_mb, dur0, mode):
                 await edit_status(status_msg,
-                    f"❌ Grande demais (~{est_mb:.0f}MB > {MAX_UPLOAD_MB}MB) mesmo comprimindo.")
+                    f"❌ O arquivo estimado (~{est_mb:.0f} MB) ultrapassa o limite de envio de {MAX_UPLOAD_MB} MB.")
                 stop_action()
                 return
 
@@ -1355,52 +1417,23 @@ async def _process_download(update, context, url, status_msg, mode, resolution,
         thumb_path = None
 
         if mode == 'audio':
-            original_fits = os.path.getsize(temp_file) <= MAX_UPLOAD_MB * 1024 * 1024
-            compatible = os.path.splitext(temp_file)[1].lower() in ('.mp3', '.m4a')
-            if has_ffmpeg() and not (original_fits and compatible):
-                print("🎧 Conversão para MP3 a 128kbps.")
-                thumb_url = info.get("thumbnail") if info else None
-                if thumb_url:
-                    try:
-                        t_path = os.path.join(tmpdir, "cover.jpg")
-                        async with httpx.AsyncClient() as client:
-                            r = await client.get(thumb_url, timeout=15)
-                            r.raise_for_status()
-                            with open(t_path, "wb") as f: f.write(r.content)
-                        thumb_path = t_path
-                    except Exception:
-                        pass
-
-                final_mp3 = os.path.join(tmpdir, f"{safe_file_name(title)[:80] or 'audio'}.mp3")
-                nth = str(min(12, os.cpu_count() or 8))
-
-
-                if _tem_encoder('libshine'):
-                    acodec = ['-c:a', 'libshine', '-b:a', '128k']
-                    codec_nome = 'shine'
-                else:
-                    acodec = ['-c:a', 'libmp3lame', '-b:a', '128k']
-                    codec_nome = 'lame'
-                cmd = ['ffmpeg', '-y', '-threads', nth, '-i', temp_file]
-                if thumb_path: cmd.extend(['-i', thumb_path, '-map', '0:a', '-map', '1:v', '-disposition:v', 'attached_pic'])
-                cmd.extend(acodec + [final_mp3])
-
-                t0_conv = time.time()
-                try:
-                    await _run_ffmpeg(cmd, timeout=120)
-                    if os.path.isfile(final_mp3) and 0 < os.path.getsize(final_mp3) <= MAX_UPLOAD_MB * 1024 * 1024:
-                        final_path = final_mp3
-                except Exception as e:
-                    print(f"ffmpeg falhou, enviando original: {e}")
-                finally:
-                    t_conv = time.time() - t0_conv
-                    print(f"🎧 conversão mp3 ({codec_nome}): {t_conv:.1f}s")
-            else:
-                print("🎧 Preservando o formato original do áudio para envio.")
+            await edit_status(status_msg, "🎧 Preparando música em MP3...")
+            t0_conv = time.time()
+            try:
+                final_path = await _prepare_mp3(temp_file, tmpdir, title, info)
+            except AudioTooLargeError:
+                await edit_status(status_msg, f"❌ Arquivo muito grande: o MP3 ultrapassa {MAX_UPLOAD_MB} MB. Tente um áudio mais curto.")
+                return
+            except Exception:
+                logger.exception("Falha na conversão para MP3")
+                await _fail("audio-conversion: falha ao preparar MP3")
+                return
+            t_conv = time.time() - t0_conv
+            print(f"🎧 MP3 pronto: {t_conv:.1f}s (sem redução automática de qualidade).")
 
         size_mb = os.path.getsize(final_path) / (1024 * 1024)
         if size_mb > MAX_UPLOAD_MB:
-            if mode != 'video':
+            if USE_LOCAL_API or mode != 'video':
                 await edit_status(status_msg,
                     f"❌ Arquivo muito grande ({size_mb:.1f}MB > {MAX_UPLOAD_MB}MB)."
                 )
@@ -1424,8 +1457,8 @@ async def _process_download(update, context, url, status_msg, mode, resolution,
 
         t_dl = time.time() - t0
         base = truncate_caption(f"✅ **{md_esc(title[:200])}**\n⏱️ ⬇️ {t_dl:.0f}s")
-        if thumb_path and os.path.exists(thumb_path):
-            resize_thumb_file(thumb_path)
+        if mode == 'audio':
+            thumb_path = await _audio_thumbnail(info, tmpdir)
         try:
             from telegram import InputFile
             from contextlib import ExitStack
@@ -1439,7 +1472,7 @@ async def _process_download(update, context, url, status_msg, mode, resolution,
 
                     with ExitStack() as st:
                         f = st.enter_context(open(final_path, "rb"))
-                        audio_in = InputFile(f, filename=os.path.basename(final_path),
+                        audio_in = InputFile(f, filename=f"{safe_file_name(title)[:80] or 'audio'}.mp3",
                                              read_file_handle=False)
                         th_in = None
                         if has_thumb:
@@ -1450,7 +1483,7 @@ async def _process_download(update, context, url, status_msg, mode, resolution,
                                 th_in = None
                         return await context.bot.send_audio(
                             chat_id=chat_id, audio=audio_in, title=title[:100],
-                            performer=(info.get("uploader") if info else None),
+                            performer=((info.get("artist") or info.get("uploader")) if info else None),
                             thumbnail=th_in,
                             caption=base,
                             parse_mode='Markdown',

@@ -29,19 +29,19 @@ def redact(text):
     text = str(text)
     secrets = {
         value.strip().strip("'\"") for key, value in os.environ.items()
-        if re.search(r"(TOKEN|PASSWORD|PASSWD|SECRET|API_KEY|PRIVATE_KEY)$", key, re.I)
+        if re.search(r"(TOKEN|PASSWORD|PASSWD|SECRET|API_KEY|API_HASH|PRIVATE_KEY)$", key, re.I)
         and len(value.strip().strip("'\"")) >= 6
     }
     for secret in sorted(secrets, key=len, reverse=True):
         text = text.replace(secret, "[REMOVIDO]").replace(quote(secret, safe=""), "[REMOVIDO]")
     text = re.sub(r"\b\d{5,}:[A-Za-z0-9_-]{20,}", "[TOKEN REMOVIDO]", text)
-    text = re.sub(r"""(?im)^.*(?:authorization|proxy-authorization|set-cookie|cookie|password|secret|(?:access_|refresh_|bot_)?token|api[_-]?key)['"]?\s*[:=].*$""",
+    text = re.sub(r"""(?im)^.*(?:authorization|proxy-authorization|set-cookie|cookie|password|secret|(?:access_|refresh_|bot_)?token|api[_-]?(?:key|hash))['"]?\s*[:=].*$""",
                   "[CREDENCIAL REMOVIDA]", text)
     # Inclui linhas Netscape, mesmo se o conteúdo for impresso por uma biblioteca.
     text = re.sub(r"(?m)^[^\n]*(?:\t|\\t)(?:TRUE|FALSE)(?:\t|\\t)[^\n]*$",
                   "[COOKIE REMOVIDO]", text)
     text = re.sub(
-        r"(?i)((?:[?&]|\b)(?:key|api_key|token|access_token|refresh_token|password|"
+        r"(?i)((?:[?&]|\b)(?:key|api_key|api_hash|token|access_token|refresh_token|password|"
         r"secret|signature|sig|credential|auth|x-amz-[\w-]+)=)[^&\s'\"<>]+",
         r"\1[REMOVIDO]", text)
     text = re.sub(r"(https?://)[^/\s@]+:[^/\s@]+@", r"\1[REMOVIDO]@", text)

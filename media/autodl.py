@@ -2,6 +2,7 @@
 import re
 import time
 import uuid
+from asyncio import QueueFull
 from media.social import post_kind, resolve_post_url
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
@@ -68,6 +69,11 @@ async def auto_dl(update: Update, context: ContextTypes.DEFAULT_TYPE):
         cancel_tokens[ctok] = {'job': tup, 'owner': uid}
         try:
             download_queue.put_nowait(tup)
+        except QueueFull:
+            active_downloads.discard((alvo, 'video'))
+            cancel_tokens.pop(ctok, None)
+            await status.edit_text("⏳ A fila de downloads está cheia. Tente novamente em alguns instantes.")
+            return
         except Exception:
             active_downloads.discard((alvo, 'video'))
             cancel_tokens.pop(ctok, None)

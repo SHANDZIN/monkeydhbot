@@ -20,6 +20,7 @@ import os
 import re
 import time
 import unicodedata
+from itertools import pairwise
 from urllib.parse import parse_qs, quote, urlparse
 
 import httpx
@@ -155,10 +156,10 @@ def _search_relevance(query, text):
         # linha". Aceita a ordem inversa, mas não junta palavras de frases
         # diferentes nem ignora palavras de conteúdo entre os termos.
         query_tokens = _search_tokens(query)
-        pairs = {frozenset((a, b)) for a, b in zip(query_tokens, query_tokens[1:]) if a != b}
+        pairs = {frozenset((a, b)) for a, b in pairwise(query_tokens) if a != b}
         for sentence in re.split(r"[.!?;\n]", text):
             tokens = _search_tokens(sentence)
-            if any(frozenset((a, b)) in pairs for a, b in zip(tokens, tokens[1:]) if a != b):
+            if any(frozenset((a, b)) in pairs for a, b in pairwise(tokens) if a != b):
                 return coverage
         return 0
     return coverage

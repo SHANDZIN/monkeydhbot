@@ -2,7 +2,7 @@ import random
 import os
 import re
 import time
-import sqlite3
+from games.scores import register, leaderboard
 import unicodedata
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
@@ -208,41 +208,18 @@ jogos_ativos = {}
 menus_forca = {}
 
 
-def _db_f():
-    conn = sqlite3.connect(DB_FORCA, timeout=15)
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS placar "
-        "(user_id INTEGER PRIMARY KEY, nome TEXT, v INTEGER DEFAULT 0, "
-        "d INTEGER DEFAULT 0, e INTEGER DEFAULT 0)"
-    )
-    return conn
-
-
 def _reg_f(uid, nome, col):
-    if not uid:
-        return
-    conn = _db_f()
-    try:
-        conn.execute(
-            "INSERT INTO placar (user_id, nome, v, d, e) VALUES (?,?,0,0,0) "
-            "ON CONFLICT(user_id) DO NOTHING", (uid, nome))
-        conn.execute(f"UPDATE placar SET {col}={col}+1, nome=? WHERE user_id=?", (nome, uid))
-        conn.commit()
-    finally:
-        conn.close()
+    return register(DB_FORCA, [(uid, nome, col)])
 
 
 def _texto_placar_f():
-    conn = _db_f()
-    try:
-        rows = conn.execute(
-            "SELECT nome, v, e, d FROM placar ORDER BY v DESC, e DESC LIMIT 10").fetchall()
-    finally:
-        conn.close()
+    rows = leaderboard(DB_FORCA)
+    if rows is None:
+        return '⚠️ Não consegui consultar o placar agora. Tente novamente.'
     if not rows:
         return "🏆 **Placar da Forca**\n\nVazio — jogue uma rodada!"
     linhas = ["🏆 **Placar da Forca** _(rodadas vencidas)_\n"]
-    for i, (nome, v, e, d) in enumerate(rows, 1):
+    for i, (nome, v, _e, _d) in enumerate(rows, 1):
         medal = {1: '🥇', 2: '🥈', 3: '🥉'}.get(i, f"{i}.")
         linhas.append(f"{medal} {nome} — {v}V")
     return "\n".join(linhas)

@@ -572,8 +572,7 @@ class YouTubeCallbackTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(youtube, "active_downloads", active), \
                 patch.object(youtube, "cancel_tokens", tokens), \
                 patch.object(youtube, "download_queue", queue):
-            with self.assertRaises(asyncio.QueueFull):
-                await youtube._download_selection(update, NS(), query, url, "audio", "720", "Test")
+            await youtube._download_selection(update, NS(), query, url, "audio", "720", "Test")
         self.assertFalse(active)
         self.assertFalse(tokens)
         query.message.delete.assert_not_awaited()
@@ -651,7 +650,7 @@ class HandlerTests(unittest.TestCase):
                 patch.object(Application, "run_polling", lambda app, **kw: captured.append(app)):
             main.main()
         handlers = {h.callback.__name__: h for h in captured[0].handlers[0]}
-        for name in ("cmd_yt", "cmd_kang", "callback_kang", "kang_creation_reply", "cmd_gsm", "cmd_speed", "auto_dl", "cmd_clima", "cmd_logs", "cmd_pergunta"):
+        for name in ("cmd_yt", "cmd_kang", "callback_kang", "kang_creation_reply", "cmd_gsm", "cmd_speed", "auto_dl", "cmd_clima", "cmd_logs", "cmd_pergunta", "cmd_atualizar", "cmd_restart", "cmd_restaurar", "cmd_backup", "gsm_callback", "youtube_button_handler", "cookies_doc_handler"):
             self.assertFalse(handlers[name].block, name)
         self.assertEqual(handlers["cmd_kang"].commands, frozenset(("kang",)))
         for extra in ("cmd_mypacks", "cmd_switch", "cmd_newpack"):
@@ -839,8 +838,8 @@ class DamasSimulationTests(unittest.TestCase):
 
 
 class OriginalMediaTests(unittest.IsolatedAsyncioTestCase):
-    async def test_unsupported_containers_are_sent_with_original_extension(self):
-        for mode, ext in (("audio", "opus"), ("video", "webm")):
+    async def test_video_containers_are_sent_with_original_extension(self):
+        for mode, ext in (("video", "webm"),):
             with self.subTest(mode=mode):
                 async def extract(url, opts, download):
                     info = {"title": "sample", "ext": ext, "formats": [fmt("source", 720, ext=ext)]}

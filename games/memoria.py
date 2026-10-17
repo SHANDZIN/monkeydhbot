@@ -156,7 +156,7 @@ async def _renderizar(g, tok):
             if 'message is not modified' not in str(error).lower():
                 logger.exception("Não foi possível atualizar o tabuleiro da memória")
                 return
-        except NetworkError as error:
+        except NetworkError:
             failures += 1
             if failures > 3:
                 logger.exception("Falha de rede ao atualizar o tabuleiro da memória")

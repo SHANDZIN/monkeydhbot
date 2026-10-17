@@ -6,6 +6,7 @@ from utils import owner_id
 TOPICS = {
     "yt": ("Midias", (
         "<b>/yt nome ou link</b> — busca e baixa áudio/vídeo.\n\n"
+        "Músicas são enviadas em MP3. Nos vídeos, escolha 720p ou 1080p.\n"
         "Link de publicação de <b>TikTok/Insta/X/FB</b> no chat baixa a mídia, sem comando.\n"
         "Fotos públicas também são aceitas. Perfis e páginas sem mídia são ignorados.")),
     "kang": ("Stickers", (

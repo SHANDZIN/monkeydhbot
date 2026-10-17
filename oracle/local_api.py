@@ -1,6 +1,7 @@
 """Instalação assistida da Bot API oficial para a VM Ubuntu do projeto."""
 import getpass
 import hashlib
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -100,8 +101,11 @@ def build_server(state):
         "cmake", "gperf", "libssl-dev", "zlib1g-dev", "git", "ca-certificates")
     source = state / "source"
     if not source.exists():
-        run("git", "clone", "--recursive", "--depth", "1",
-            "https://github.com/tdlib/telegram-bot-api.git", str(source))
+        with tempfile.TemporaryDirectory(prefix='clone-', dir=state) as temp:
+            staged_source = Path(temp) / 'source'
+            run("git", "clone", "--recursive", "--depth", "1",
+                "https://github.com/tdlib/telegram-bot-api.git", str(staged_source))
+            os.replace(staged_source, source)
     else:
         run("git", "-C", str(source), "submodule", "update", "--init", "--recursive")
     build = source / "build"
@@ -231,11 +235,20 @@ def migrate(bot_dir, state, token, already_local):
 def main():
     state = Path.home() / ".local/share/monkeydhbot/local-api"
     preflight(BOT_DIR, state)
+    with (state / 'setup.lock').open('a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise SetupError('Já existe uma instalação da API local em andamento.') from None
+        _configure(state)
+
+
+def _configure(state):
     bot_env = dotenv_values(BOT_DIR / ".env", interpolate=False)
     token = (bot_env.get("BOT_TOKEN") or "").strip()
     if not re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]+", token):
         raise SetupError("Preencha um BOT_TOKEN válido no .env antes de continuar.")
-    already_local = (bot_env.get("USE_LOCAL_API") or "false").lower() == "true"
+    already_local = (bot_env.get("USE_LOCAL_API") or "false").strip().lower() in ('true', '1', 'yes')
     if already_local and (bot_env.get("LOCAL_API_URL") or "http://localhost:8081").rstrip("/") not in (
             LOCAL_URL, "http://localhost:8081"):
         raise SetupError("Seu bot já aponta para outro servidor local. Esta configuração não será substituída.")

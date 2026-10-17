@@ -5,7 +5,7 @@ import time
 import uuid
 import random
 import asyncio
-import sqlite3
+from games.scores import register, leaderboard
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
 
@@ -25,28 +25,8 @@ DB_DAMAS = os.path.join(BASE_DAMAS, "damas.db")
 jogos_damas = {}
 
 
-def _db():
-    conn = sqlite3.connect(DB_DAMAS, timeout=15)
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS placar "
-        "(user_id INTEGER PRIMARY KEY, nome TEXT, v INTEGER DEFAULT 0, "
-        "d INTEGER DEFAULT 0, e INTEGER DEFAULT 0)"
-    )
-    return conn
-
-
-def _reg(uid, nome, col):
-    if not uid:
-        return
-    conn = _db()
-    try:
-        conn.execute(
-            "INSERT INTO placar (user_id, nome, v, d, e) VALUES (?,?,0,0,0) "
-            "ON CONFLICT(user_id) DO NOTHING", (uid, nome))
-        conn.execute(f"UPDATE placar SET {col}={col}+1, nome=? WHERE user_id=?", (nome, uid))
-        conn.commit()
-    finally:
-        conn.close()
+def _reg(*results):
+    return register(DB_DAMAS, results)
 
 
 def _ids(g, lado):
@@ -56,12 +36,9 @@ def _ids(g, lado):
 
 
 def _texto_placar():
-    conn = _db()
-    try:
-        rows = conn.execute(
-            "SELECT nome, v, e, d FROM placar ORDER BY v DESC, e DESC LIMIT 10").fetchall()
-    finally:
-        conn.close()
+    rows = leaderboard(DB_DAMAS)
+    if rows is None:
+        return '⚠️ Não consegui consultar o placar agora. Tente novamente.'
     if not rows:
         return "🏆 **Placar das Damas**\n\nVazio — jogue uma partida!"
     linhas = ["🏆 **Placar das Damas**\n"]
@@ -176,7 +153,7 @@ def _gen_passos(board, lado, travada=None):
     # Lei da maioria: só oferece caminhos que capturam o máximo possível.
     sizes = [_tamanho_captura(board, st, lado) for st in passos]
     maximum = max(sizes)
-    return [st for st, size in zip(passos, sizes) if size == maximum]
+    return [st for st, size in zip(passos, sizes, strict=True) if size == maximum]
 
 
 def _aplica(board, passo, lado):
@@ -409,13 +386,13 @@ def _fazer_passo(g, passo):
         g['status'] = 'over'
         g['resultado'] = _texto_resultado(g, lado, motivo)
         (wid, wnome), (lid, lnome) = _ids(g, lado)
-        _reg(wid, wnome, 'v')
-        _reg(lid, lnome, 'd')
+        if _reg((wid, wnome, 'v'), (lid, lnome, 'd')) is False:
+            g['resultado'] += '\n⚠️ Não consegui salvar o placar desta partida.'
     elif g['sem_cap'] >= SEM_CAPTURA_MAX:
         g['status'] = 'over'
         g['resultado'] = "🎲 **Damas**\n🤝 **Empate!** 20 lances de cada jogador só com damas, sem captura."
-        _reg(g['w_id'], g['w_nome'], 'e')
-        _reg(g['b_id'], g['b_nome'], 'e')
+        if _reg((g['w_id'], g['w_nome'], 'e'), (g['b_id'], g['b_nome'], 'e')) is False:
+            g['resultado'] += '\n⚠️ Não consegui salvar o placar desta partida.'
     return True
 
 
@@ -564,8 +541,8 @@ async def callback_damas(update: Update, context: ContextTypes.DEFAULT_TYPE):
         g['status'] = 'over'
         g['resultado'] = _texto_resultado(g, lado_v, f"W.O. ({quitter} desistiu)")
         (wid, wnome), (lid, lnome) = _ids(g, lado_v)
-        _reg(wid, wnome, 'v')
-        _reg(lid, lnome, 'd')
+        if _reg((wid, wnome, 'v'), (lid, lnome, 'd')) is False:
+            g['resultado'] += '\n⚠️ Não consegui salvar o placar desta partida.'
         await query.edit_message_text(_texto(g), reply_markup=_teclado(g, tok), parse_mode='Markdown')
         await query.answer("Você desistiu. 🏳️")
         return
