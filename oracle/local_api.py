@@ -147,7 +147,7 @@ Wants=network-online.target
 Type=simple
 User={user}
 WorkingDirectory={str(data).replace('%', '%%')}
-EnvironmentFile={unit_quote(secret)}
+EnvironmentFile={str(secret).replace('%', '%%')}
 ExecStart={unit_quote(binary)} --local --http-ip-address=127.0.0.1 --http-port=8081
 Restart=on-failure
 RestartSec=5

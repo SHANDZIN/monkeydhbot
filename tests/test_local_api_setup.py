@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+import uuid
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError, URLError
 
@@ -61,6 +62,7 @@ class LocalApiSetupTests(unittest.TestCase):
             self.assertNotIn("b" * 32, unit)
             self.assertNotIn("b" * 32, repr(commands))
             secret = state / "credentials.env"
+            self.assertIn(f'EnvironmentFile={secret}\n', unit)
             self.assertEqual(secret.stat().st_mode & 0o777, 0o600)
             self.assertEqual(dotenv_values(secret)["TELEGRAM_API_HASH"], "b" * 32)
 
@@ -193,4 +195,30 @@ class LocalApiSetupTests(unittest.TestCase):
                 setup.install_service(state, Path("/usr/bin/true"), "123", "a" * 32)
             result = subprocess.run(["systemd-analyze", "verify", str(state / "local-api.service")],
                                     capture_output=True, text=True, check=False)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotIn('not absolute', result.stderr)
+            self.assertNotIn('ignoring', result.stderr.lower())
+
+    @unittest.skipUnless(shutil.which('systemd-run'), 'systemd-run indisponível')
+    def test_real_systemd_loads_credentials_from_generated_environment_file(self):
+        manager = subprocess.run(['systemctl', '--user', 'is-system-running'],
+                                 capture_output=True, text=True, check=False, timeout=5)
+        if manager.stdout.strip() not in ('running', 'degraded', 'starting'):
+            self.skipTest('systemd do usuário indisponível')
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td) / 'pasta com espaço'
+            state.mkdir()
+            with patch.object(setup, 'run'), patch.object(setup, 'port_open', return_value=True), \
+                    patch.object(setup, 'service_active', return_value=True):
+                setup.install_service(state, Path('/usr/bin/true'), '12345', 'a' * 32)
+            unit = (state / 'local-api.service').read_text()
+            environment_line = next(line for line in unit.splitlines() if line.startswith('EnvironmentFile='))
+            # Serviço transitório do usuário: não instala nem modifica serviços do bot.
+            code = ("import os; assert os.getenv('TELEGRAM_API_ID') == '12345'; "
+                    "assert os.getenv('TELEGRAM_API_HASH') == 'a' * 32")
+            result = subprocess.run([
+                'systemd-run', '--user', '--wait', '--pipe', '--collect', '--quiet',
+                '--unit=monkeydhbot-env-test-' + uuid.uuid4().hex,
+                '--property=' + environment_line, '/usr/bin/python3', '-c', code],
+                capture_output=True, text=True, check=False, timeout=15)
             self.assertEqual(result.returncode, 0, result.stderr)
