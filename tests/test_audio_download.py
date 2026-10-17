@@ -1,0 +1,212 @@
+"""Downloads de áudio simulados e integração yt-dlp apenas com HTTP local."""
+import asyncio
+import functools
+import re
+import shutil
+import tempfile
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from types import SimpleNamespace as NS
+from unittest.mock import AsyncMock, Mock, patch
+
+import yt_dlp
+from media import downloader as dl
+
+MB = 1024 * 1024
+
+
+class AudioDownloadTests(unittest.IsolatedAsyncioTestCase):
+    async def run_download(self, extract, ffmpeg=False, encode=None, cookies=False):
+        sent = NS(caption="ok", caption_entities=[], edit_caption=AsyncMock())
+        bot = NS(send_audio=AsyncMock(return_value=sent), send_document=AsyncMock(return_value=sent),
+                 send_video=AsyncMock(return_value=sent))
+        stop = Mock()
+        with patch.object(dl, "base_ydl_opts", side_effect=lambda extra=None: dict(extra or {})), \
+                patch.object(dl, "_extract_info_async", side_effect=extract) as extraction, \
+                patch.object(dl, "has_ffmpeg", return_value=ffmpeg), \
+                patch.object(dl, "has_aria2c", return_value=False), \
+                patch.object(dl, "find_cookies", return_value="/fake/cookies.txt"), \
+                patch.object(dl, "pode_usar_cookies", return_value=cookies), \
+                patch.object(dl, "_tem_encoder", return_value=False), \
+                patch.object(dl, "_run_ffmpeg", AsyncMock(side_effect=encode)) as conversion, \
+                patch.object(dl, "wait_for_send_slot", AsyncMock()), \
+                patch.object(dl.asyncio, "sleep", AsyncMock()), \
+                patch.object(dl, "edit_status", AsyncMock()) as status:
+            await dl._process_download(NS(effective_chat=NS(id=1)), NS(bot=bot),
+                                       "https://www.youtube.com/watch?v=n_-wxIEAQ70", NS(delete=AsyncMock()),
+                                       "audio", None, "sample", stop)
+        return NS(bot=bot, status=status, stop=stop, extraction=extraction, conversion=conversion)
+
+    async def test_source_over_43mb_can_finish_then_be_converted_and_sent(self):
+        async def extract(_url, opts, download):
+            self.assertTrue(download)
+            self.assertGreater(opts["max_filesize"], 50 * MB)
+            with Path(opts["outtmpl"].replace("%(ext)s", "m4a")).open("wb") as source:
+                source.truncate(50 * MB)
+            return {"title": "sample", "duration": 3600, "ext": "m4a"}
+        def encode(cmd, timeout):
+            self.assertIn("128k", cmd)
+            Path(cmd[-1]).write_bytes(b"finished mp3")
+        result = await self.run_download(extract, ffmpeg=True, encode=encode)
+        result.bot.send_audio.assert_awaited_once()
+        self.assertTrue(result.bot.send_audio.call_args.kwargs["audio"].filename.endswith(".mp3"))
+        result.extraction.assert_awaited_once()
+
+    async def test_partial_truthy_result_is_retried_and_never_sent(self):
+        calls = []
+        async def extract(_url, opts, download):
+            calls.append(dict(opts))
+            Path(opts["outtmpl"].replace("%(ext)s", "m4a.part")).write_bytes(b"partial")
+            return {"title": "sample", "ext": "m4a"}
+        result = await self.run_download(extract, cookies=True)
+        self.assertEqual(len(calls), 2)
+        self.assertNotIn("cookiefile", calls[0])
+        self.assertIn("cookiefile", calls[1])
+        result.bot.send_audio.assert_not_awaited()
+        result.bot.send_document.assert_not_awaited()
+        self.assertIn("interrompido", result.status.call_args.args[1])
+        self.assertNotIn("vazio", result.status.call_args.args[1])
+
+    async def test_partial_first_attempt_can_resume_to_a_complete_file(self):
+        calls = [0]
+        async def extract(_url, opts, download):
+            calls[0] += 1
+            ext = "m4a.part" if calls[0] == 1 else "m4a"
+            Path(opts["outtmpl"].replace("%(ext)s", ext)).write_bytes(b"audio")
+            return {"title": "sample", "ext": "m4a", "duration": 60}
+        result = await self.run_download(extract)
+        self.assertEqual(calls[0], 2)
+        result.bot.send_audio.assert_awaited_once()
+        self.assertTrue(result.bot.send_audio.call_args.kwargs["audio"].filename.endswith(".m4a"))
+
+    async def test_size_abort_is_not_retried_as_authentication_failure(self):
+        async def extract(*_args, **_kwargs):
+            raise yt_dlp.utils.DownloadError("File is larger than max-filesize (123 > 100). Aborting.")
+        result = await self.run_download(extract, cookies=True)
+        result.extraction.assert_awaited_once()
+        result.bot.send_audio.assert_not_awaited()
+        self.assertIn("original", result.status.call_args.args[1])
+        self.assertNotIn("cookies", result.status.call_args.args[1])
+
+    async def test_unknown_size_download_is_bounded_by_actual_bytes(self):
+        async def extract(_url, opts, download):
+            opts["progress_hooks"][0]({"status": "downloading", "downloaded_bytes": opts["max_filesize"] + 1})
+        result = await self.run_download(extract)
+        result.extraction.assert_awaited_once()
+        result.bot.send_audio.assert_not_awaited()
+        self.assertIn("original", result.status.call_args.args[1])
+
+    async def test_compatible_original_is_sent_without_lossy_conversion(self):
+        async def extract(_url, opts, download):
+            Path(opts["outtmpl"].replace("%(ext)s", "m4a")).write_bytes(b"original")
+            return {"title": "sample", "ext": "m4a", "duration": 60}
+        result = await self.run_download(extract, ffmpeg=True)
+        result.conversion.assert_not_awaited()
+        result.bot.send_audio.assert_awaited_once()
+        self.assertTrue(result.bot.send_audio.call_args.kwargs["audio"].filename.endswith(".m4a"))
+
+    async def test_local_api_retains_large_audio_upload_budget(self):
+        async def extract(_url, opts, download):
+            with Path(opts["outtmpl"].replace("%(ext)s", "m4a")).open("wb") as source:
+                source.truncate(50 * MB)
+            return {"title": "sample", "ext": "m4a", "duration": 7200}
+        with patch.object(dl, "MAX_UPLOAD_MB", 1900):
+            self.assertGreaterEqual(dl._audio_source_limit(), 1900 * MB)
+            result = await self.run_download(extract, ffmpeg=True)
+        result.conversion.assert_not_awaited()
+        result.bot.send_audio.assert_awaited_once()
+
+    async def test_oversized_audio_is_rejected_without_lowering_bitrate(self):
+        async def extract(_url, opts, download):
+            with Path(opts["outtmpl"].replace("%(ext)s", "m4a")).open("wb") as source:
+                source.truncate(60 * MB)
+            return {"title": "sample", "ext": "m4a", "duration": 7200}
+        def encode(cmd, timeout):
+            self.assertIn("128k", cmd)
+            with Path(cmd[-1]).open("wb") as output:
+                output.truncate(49 * MB)
+        result = await self.run_download(extract, ffmpeg=True, encode=encode)
+        result.conversion.assert_awaited_once()
+        result.bot.send_audio.assert_not_awaited()
+        result.bot.send_document.assert_not_awaited()
+        self.assertIn("Arquivo muito grande", result.status.call_args.args[1])
+
+    async def test_empty_result_also_reports_interrupted_download(self):
+        result = await self.run_download(AsyncMock(return_value=None))
+        self.assertEqual(result.extraction.await_count, 2)
+        self.assertIn("interrompido", result.status.call_args.args[1])
+        result.bot.send_audio.assert_not_awaited()
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg indisponível")
+    async def test_real_audio_conversion_produces_a_completed_mp3(self):
+        real_ffmpeg = dl._run_ffmpeg
+        with tempfile.TemporaryDirectory() as td:
+            source = Path(td, "source.wav")
+            await real_ffmpeg(["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi",
+                               "-i", "sine=frequency=440:duration=1", str(source)], timeout=15)
+            async def extract(_url, opts, download):
+                shutil.copyfile(source, opts["outtmpl"].replace("%(ext)s", "wav"))
+                return {"title": "synthetic audio", "ext": "wav", "duration": 1}
+            result = await self.run_download(extract, ffmpeg=True, encode=real_ffmpeg)
+        result.conversion.assert_awaited_once()
+        self.assertIn("128k", result.conversion.call_args.args[0])
+        result.bot.send_audio.assert_awaited_once()
+        self.assertTrue(result.bot.send_audio.call_args.kwargs["audio"].filename.endswith(".mp3"))
+
+
+class RangeHandler(BaseHTTPRequestHandler):
+    body = b"test audio" * 20000
+
+    def do_GET(self):
+        match = re.match(r"bytes=(\d+)-(\d*)", self.headers.get("Range", ""))
+        start = int(match[1]) if match else 0
+        end = min(int(match[2]) if match and match[2] else len(self.body) - 1, len(self.body) - 1)
+        self.send_response(206 if match else 200)
+        self.send_header("Content-Type", "audio/mp4")
+        self.send_header("Content-Length", str(end - start + 1))
+        if match:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{len(self.body)}")
+        self.end_headers()
+        try:
+            self.wfile.write(self.body[start:end + 1])
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def log_message(self, *_args):
+        pass
+
+
+class YtDlpSizeIntegrationTests(unittest.IsolatedAsyncioTestCase):
+    """Usa o downloader HTTP real, sem acessar sites nem o Telegram."""
+    async def test_real_chunked_size_abort_raises_instead_of_returning_truthy_metadata(self):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), RangeHandler)
+        thread = threading.Thread(target=functools.partial(server.serve_forever, poll_interval=0.01), daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                url = f"http://127.0.0.1:{server.server_port}/audio.m4a"
+                def extract(ydl, _url, download):
+                    return ydl.process_ie_result({"id": "test", "title": "test", "url": url,
+                                                  "ext": "m4a", "vcodec": "none", "acodec": "aac"}, download=download)
+                with patch.object(yt_dlp.YoutubeDL, "extract_info", extract):
+                    opts = {
+                        "quiet": True, "no_warnings": True, "fixup": "never",
+                        "outtmpl": str(Path(td, "media.%(ext)s")),
+                        "max_filesize": 96 * 1024, "http_chunk_size": 64 * 1024,
+                    }
+                    with self.assertRaisesRegex(yt_dlp.utils.DownloadError, "larger than max-filesize"):
+                        await dl._extract_info_async(url, opts, download=True)
+                    self.assertIsNone(dl._downloaded_file(td, {"ext": "m4a"}))
+                    self.assertTrue(Path(td, "media.m4a.part").is_file())
+                    opts["max_filesize"] = dl._audio_source_limit()
+                    info = await dl._extract_info_async(url, opts, download=True)
+                completed = dl._downloaded_file(td, info)
+                self.assertIsNotNone(completed)
+                self.assertEqual(Path(completed).read_bytes(), RangeHandler.body)
+                self.assertFalse(Path(td, "media.m4a.part").exists())
+        finally:
+            await asyncio.to_thread(server.shutdown)
+            server.server_close()
+            thread.join(timeout=1)

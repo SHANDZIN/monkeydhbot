@@ -133,6 +133,12 @@ def _is_transient(err) -> bool:
 def _download_error_message(url, error):
     low = str(error or "").lower()
     site = platform(url)
+    if "audio-source-limit" in low or "larger than max-filesize" in low:
+        return ("❌ O arquivo original é grande demais para processar neste servidor.\n"
+                "Tente um áudio mais curto.")
+    if "download-incomplete" in low:
+        return ("❌ O download foi interrompido antes de concluir o arquivo.\n"
+                "Tente novamente em alguns instantes.")
     if "ip address is blocked" in low:
         label = {"tiktok": "TikTok", "instagram": "Instagram", "facebook": "Facebook", "x": "X"}.get(site, "O site")
         return (f"❌ {label} bloqueou o IP do servidor para esse conteúdo.\n"
@@ -638,10 +644,48 @@ async def _run_ffmpeg(cmd, timeout):
         raise subprocess.CalledProcessError(process.returncode, cmd, stdout, stderr)
 
 
+class _DownloadLog:
+    """Registra abortos por tamanho que o yt-dlp retorna sem lançar exceção."""
+    def __init__(self, delegate=None):
+        self.limit_error = None
+        self.delegate = delegate
+
+    def debug(self, message):
+        if "larger than max-filesize" in str(message).lower():
+            self.limit_error = str(message)
+            logger.warning("yt-dlp interrompeu o download: %s", message)
+        if self.delegate:
+            self.delegate.debug(message)
+
+    def warning(self, message):
+        if self.delegate:
+            self.delegate.warning(message)
+
+    def error(self, message):
+        if self.delegate:
+            self.delegate.error(message)
+        else:
+            logger.warning("yt-dlp: %s", message)
+
+
+def _audio_source_limit():
+    # Limite de processamento, separado do tamanho final permitido pelo Telegram.
+    return max(256, MAX_UPLOAD_MB) * 1024 * 1024
+
+
+def _source_size_guard(limit):
+    def check(progress):
+        if (progress.get("downloaded_bytes") or 0) > limit:
+            raise yt_dlp.utils.DownloadCancelled("audio-source-limit: original excede o limite de processamento")
+    return check
+
+
 async def _extract_info_async(url, opts, download):
 
     stopped = _th.Event()
     snapshot = dict(opts)
+    capture = _DownloadLog(snapshot.get('logger'))
+    snapshot['logger'] = capture
 
     def check_cancel(_):
         if stopped.is_set():
@@ -652,7 +696,10 @@ async def _extract_info_async(url, opts, download):
     def extract():
         check_cancel(None)
         with yt_dlp.YoutubeDL(snapshot) as ydl:
-            return ydl.extract_info(url, download=download)
+            result = ydl.extract_info(url, download=download)
+            if download and capture.limit_error:
+                raise yt_dlp.utils.DownloadError(capture.limit_error)
+            return result
 
     future = asyncio.get_running_loop().run_in_executor(pool_dl, extract)
     try:
@@ -1228,8 +1275,8 @@ async def _process_download(update, context, url, status_msg, mode, resolution,
             if pode_cookies:
                 print("🔁 download anônimo primeiro (cookies na reserva)")
         if mode == 'audio':
-
-            ydl_opts['max_filesize'] = (MAX_UPLOAD_MB - 5) * 1024 * 1024
+            ydl_opts['max_filesize'] = _audio_source_limit()
+            ydl_opts['progress_hooks'].insert(0, _source_size_guard(_audio_source_limit()))
 
         if has_aria2c() and os.getenv("USE_ARIA2", "1") == "1":
             ydl_opts['external_downloader'] = 'aria2c'
@@ -1242,12 +1289,15 @@ async def _process_download(update, context, url, status_msg, mode, resolution,
         for attempt in (1, 2):
             try:
                 dl_info = await _extract_info_async(url, ydl_opts, download=True)
-                if dl_info:
+                if dl_info and _downloaded_file(tmpdir, dl_info):
                     downloaded = True
                     break
+                raise yt_dlp.utils.DownloadError("download-incomplete: nenhum arquivo de mídia foi concluído")
             except Exception as e:
                 last_err = str(e)[:500]
                 logger.warning("Download falhou | tentativa=%s", attempt, exc_info=True)
+                if "audio-source-limit" in last_err.lower() or "larger than max-filesize" in last_err.lower():
+                    break
                 if 'ip address is blocked' in last_err.lower():
                     break
                 if 'impersonate' in last_err.lower():
@@ -1286,8 +1336,7 @@ async def _process_download(update, context, url, status_msg, mode, resolution,
             print(f"⚠️ log pós-download falhou: {e}")
         temp_file = _downloaded_file(tmpdir, dl_info)
         if not temp_file:
-            await edit_status(status_msg, "❌ Download vazio (nada foi baixado).")
-            stop_action()
+            await _fail("download-incomplete: arquivo concluído não foi encontrado")
             return
 
 
@@ -1306,7 +1355,10 @@ async def _process_download(update, context, url, status_msg, mode, resolution,
         thumb_path = None
 
         if mode == 'audio':
-            if has_ffmpeg():
+            original_fits = os.path.getsize(temp_file) <= MAX_UPLOAD_MB * 1024 * 1024
+            compatible = os.path.splitext(temp_file)[1].lower() in ('.mp3', '.m4a')
+            if has_ffmpeg() and not (original_fits and compatible):
+                print("🎧 Conversão para MP3 a 128kbps.")
                 thumb_url = info.get("thumbnail") if info else None
                 if thumb_url:
                     try:
@@ -1327,7 +1379,7 @@ async def _process_download(update, context, url, status_msg, mode, resolution,
                     acodec = ['-c:a', 'libshine', '-b:a', '128k']
                     codec_nome = 'shine'
                 else:
-                    acodec = ['-c:a', 'libmp3lame', '-q:a', '4']
+                    acodec = ['-c:a', 'libmp3lame', '-b:a', '128k']
                     codec_nome = 'lame'
                 cmd = ['ffmpeg', '-y', '-threads', nth, '-i', temp_file]
                 if thumb_path: cmd.extend(['-i', thumb_path, '-map', '0:a', '-map', '1:v', '-disposition:v', 'attached_pic'])
@@ -1336,14 +1388,15 @@ async def _process_download(update, context, url, status_msg, mode, resolution,
                 t0_conv = time.time()
                 try:
                     await _run_ffmpeg(cmd, timeout=120)
-                    if os.path.exists(final_mp3): final_path = final_mp3
+                    if os.path.isfile(final_mp3) and 0 < os.path.getsize(final_mp3) <= MAX_UPLOAD_MB * 1024 * 1024:
+                        final_path = final_mp3
                 except Exception as e:
                     print(f"ffmpeg falhou, enviando original: {e}")
                 finally:
                     t_conv = time.time() - t0_conv
                     print(f"🎧 conversão mp3 ({codec_nome}): {t_conv:.1f}s")
             else:
-                print("⚠️ ffmpeg não encontrado: enviando áudio sem converter para MP3.")
+                print("🎧 Preservando o formato original do áudio para envio.")
 
         size_mb = os.path.getsize(final_path) / (1024 * 1024)
         if size_mb > MAX_UPLOAD_MB:
