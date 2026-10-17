@@ -90,14 +90,26 @@ Como dono, envie um arquivo `cookies.txt` no formato Netscape no privado do bot.
 
 ### Telegram Bot API local
 
-Se você já possui um servidor Telegram Bot API local configurado, adicione:
+Para instalar e ativar na VM Ubuntu, execute como o mesmo usuário da instalação do bot:
+
+```bash
+bash oracle/local-api.sh
+```
+
+O instalador pede o `api_id` e o `api_hash`, obtidos em [my.telegram.org](https://my.telegram.org), compila o [servidor oficial](https://github.com/tdlib/telegram-bot-api), configura seu início automático e migra o bot. A primeira compilação pode demorar; o bot continua rodando durante essa etapa. O hash é digitado com entrada oculta. As credenciais e o backup do `.env` ficam em `~/.local/share/monkeydhbot/local-api/`, com acesso restrito ao usuário.
+
+Você também pode preencher `TELEGRAM_API_ID` e `TELEGRAM_API_HASH` no `.env` antes de executar o instalador. Depois da instalação, as atualizações continuam normalmente por `/atualizar`.
+
+O instalador configura automaticamente no `.env`:
 
 ```dotenv
 USE_LOCAL_API=true
-LOCAL_API_URL=http://localhost:8081
+LOCAL_API_URL=http://127.0.0.1:8081
 ```
 
-Com essa opção, o código do bot utiliza um teto de envio de 1900 MB; sem ela, utiliza 48 MB. O instalador deste projeto não instala o servidor Bot API.
+Com essa opção, o bot utiliza um teto de envio de 1900 MB; sem ela, utiliza 48 MB. O serviço `monkeydhbot-local-api` escuta apenas dentro da VM, sem precisar abrir porta no firewall. Para consultar seus registros, use `sudo journalctl -u monkeydhbot-local-api -n 50`.
+
+Se já usa um servidor Bot API próprio, basta configurar `USE_LOCAL_API=true` e `LOCAL_API_URL` com o endereço dele e reiniciar o bot; não execute o instalador acima sobre outra instalação.
 
 ## Iniciar e acompanhar
 
