@@ -1,7 +1,6 @@
 """Jogo da memória solo inline: 8 pares, conta jogadas e tempo, top 5."""
 import os
 import logging
-import re
 import time
 import uuid
 import random
@@ -12,6 +11,7 @@ from datetime import timedelta
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
 from telegram.error import BadRequest, NetworkError, RetryAfter, TelegramError
+from games import safe_name as _safe
 
 PARES = ['🍎', '🚗', '🐶', '⚽', '🌙', '⭐', '🎈', '🎮']
 TAM = 16
@@ -173,10 +173,6 @@ async def _renderizar(g, tok):
                 g['_hide_task'] = _tarefa(_esconder_par(g, tok, pair_token))
 
 
-def _safe(nome):
-    return re.sub(r'[*_`\[\]]', '', nome or 'Jogador')[:30]
-
-
 def _novo_token():
     return uuid.uuid4().hex[:6]
 
@@ -193,11 +189,14 @@ def _limpar():
 
 
 def _db():
-    conn = sqlite3.connect(DB_MEM, timeout=15)
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS placar "
-        "(user_id INTEGER PRIMARY KEY, nome TEXT, jogadas INTEGER, segundos INTEGER)"
-    )
+    conn = sqlite3.connect(DB_MEM, timeout=0.5)
+    try:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS placar "
+            "(user_id INTEGER PRIMARY KEY, nome TEXT, jogadas INTEGER, segundos INTEGER)")
+    except BaseException:
+        conn.close()
+        raise
     return conn
 
 
@@ -214,26 +213,29 @@ def _top5():
 def _salva_recorde(uid, nome, jogadas, segundos):
     conn = _db()
     try:
-        row = conn.execute("SELECT jogadas, segundos FROM placar WHERE user_id=?", (uid,)).fetchone()
-        if row is None or (jogadas, segundos) < (row[0], row[1]):
-            conn.execute(
-                "INSERT INTO placar (user_id, nome, jogadas, segundos) VALUES (?,?,?,?) "
-                "ON CONFLICT(user_id) DO UPDATE SET nome=excluded.nome, "
-                "jogadas=excluded.jogadas, segundos=excluded.segundos",
-                (uid, nome, jogadas, segundos))
-            conn.commit()
-            return True
-        return False
+        cursor = conn.execute(
+            "INSERT INTO placar (user_id, nome, jogadas, segundos) VALUES (?,?,?,?) "
+            "ON CONFLICT(user_id) DO UPDATE SET nome=excluded.nome, "
+            "jogadas=excluded.jogadas, segundos=excluded.segundos "
+            "WHERE (excluded.jogadas, excluded.segundos) < (placar.jogadas, placar.segundos)",
+            (uid, nome, jogadas, segundos))
+        conn.commit()
+        return cursor.rowcount > 0
     finally:
         conn.close()
 
 
 def _texto_placar():
-    rows = _top5()
+    try:
+        rows = _top5()
+    except sqlite3.Error:
+        logger.exception('Falha ao consultar o placar da memória')
+        return '⚠️ Não consegui consultar o placar agora. Tente novamente.'
     if not rows:
         return "🏆 **Memória — Top 5**\n\nVazio — jogue uma partida!"
     linhas = ["🏆 **Memória — Top 5** _(menos jogadas)_\n"]
     for i, (nome, jogadas, segundos) in enumerate(rows, 1):
+        nome = _safe(nome)
         medal = {1: '🥇', 2: '🥈', 3: '🥉'}.get(i, f"{i}.")
         linhas.append(f"{medal} {nome} — {jogadas} jogadas em {segundos}s")
     return "\n".join(linhas)
@@ -373,7 +375,7 @@ async def callback_memoria(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await _responder(query, "Abra o placar pelo menu do seu jogo.")
             return
         await query.edit_message_text(
-            _texto_placar(),
+            await asyncio.to_thread(_texto_placar),
             reply_markup=InlineKeyboardMarkup([[
                 InlineKeyboardButton("🔙 Voltar", callback_data=f"mm_{tok}_pback"),
             ]]),
@@ -487,7 +489,7 @@ async def callback_memoria(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 if len(g['ok']) == TAM:
                     segs = _tempo(g)
                     try:
-                        rec = _salva_recorde(uid, g['nome'], g['jogadas'], segs)
+                        rec = await asyncio.to_thread(_salva_recorde, uid, g['nome'], g['jogadas'], segs)
                         recorde = '🏆 **Novo recorde!**' if rec else ''
                     except sqlite3.Error:
                         logger.exception("Falha ao salvar o recorde da memória")

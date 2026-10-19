@@ -1,13 +1,14 @@
 """Campo minado 5x5 solo inline: bandeiras, timer e top 5."""
 import os
 import logging
-import re
+import asyncio
 import time
 import uuid
 import random
 import sqlite3
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
+from games import safe_name as _safe
 
 TAM = 5
 NMINAS = 5
@@ -19,10 +20,6 @@ DB_MINAS = os.path.join(BASE_MINAS, "minas.db")
 
 jogos_minas = {}
 logger = logging.getLogger(__name__)
-
-
-def _safe(nome):
-    return re.sub(r'[*_`\[\]]', '', nome or 'Jogador')[:30]
 
 
 def _novo_token():
@@ -56,10 +53,12 @@ def _plantar(g, livre):
 
 
 def _db():
-    conn = sqlite3.connect(DB_MINAS, timeout=15)
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS placar (user_id INTEGER PRIMARY KEY, nome TEXT, segundos INTEGER)"
-    )
+    conn = sqlite3.connect(DB_MINAS, timeout=0.5)
+    try:
+        conn.execute("CREATE TABLE IF NOT EXISTS placar (user_id INTEGER PRIMARY KEY, nome TEXT, segundos INTEGER)")
+    except BaseException:
+        conn.close()
+        raise
     return conn
 
 
@@ -75,25 +74,27 @@ def _top5():
 def _salva_recorde(uid, nome, segundos):
     conn = _db()
     try:
-        row = conn.execute("SELECT segundos FROM placar WHERE user_id=?", (uid,)).fetchone()
-        if row is None or segundos < row[0]:
-            conn.execute(
-                "INSERT INTO placar (user_id, nome, segundos) VALUES (?,?,?) "
-                "ON CONFLICT(user_id) DO UPDATE SET nome=excluded.nome, segundos=excluded.segundos",
-                (uid, nome, segundos))
-            conn.commit()
-            return True
-        return False
+        cursor = conn.execute(
+            "INSERT INTO placar (user_id, nome, segundos) VALUES (?,?,?) "
+            "ON CONFLICT(user_id) DO UPDATE SET nome=excluded.nome, segundos=excluded.segundos "
+            "WHERE excluded.segundos < placar.segundos", (uid, nome, segundos))
+        conn.commit()
+        return cursor.rowcount > 0
     finally:
         conn.close()
 
 
 def _texto_placar():
-    rows = _top5()
+    try:
+        rows = _top5()
+    except sqlite3.Error:
+        logger.exception('Falha ao consultar o placar do minado')
+        return '⚠️ Não consegui consultar o placar agora. Tente novamente.'
     if not rows:
         return "🏆 **Minado — Top 5**\n\nVazio — jogue uma partida!"
     linhas = ["🏆 **Minado — Top 5** _(menor tempo)_\n"]
     for i, (nome, segundos) in enumerate(rows, 1):
+        nome = _safe(nome)
         medal = {1: '🥇', 2: '🥈', 3: '🥉'}.get(i, f"{i}.")
         linhas.append(f"{medal} {nome} — {_segs_fmt(segundos)}")
     return "\n".join(linhas)
@@ -242,7 +243,7 @@ async def callback_minas(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.answer("Abra o placar pelo menu do seu jogo.")
             return
         await query.edit_message_text(
-            _texto_placar(),
+            await asyncio.to_thread(_texto_placar),
             reply_markup=InlineKeyboardMarkup([[
                 InlineKeyboardButton("🔙 Voltar", callback_data=f"mi_{tok}_pback"),
             ]]),
@@ -357,7 +358,7 @@ async def callback_minas(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if len(g['abertas']) == TAM * TAM - NMINAS:
             segs = _tempo(g)
             try:
-                rec = _salva_recorde(uid, g['nome'], segs)
+                rec = await asyncio.to_thread(_salva_recorde, uid, g['nome'], segs)
                 recorde = "🏆 **Novo recorde!**" if rec else ""
             except sqlite3.Error:
                 logger.exception("Falha ao salvar o recorde do minado")

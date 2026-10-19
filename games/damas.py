@@ -1,11 +1,11 @@
 """Damas brasileiras inline: versus, solo e placar."""
-import re
 import os
 import time
 import uuid
 import random
 import asyncio
 from games.scores import register, leaderboard
+from games import safe_name as _safe
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
 
@@ -43,13 +43,10 @@ def _texto_placar():
         return "🏆 **Placar das Damas**\n\nVazio — jogue uma partida!"
     linhas = ["🏆 **Placar das Damas**\n"]
     for i, (nome, v, e, d) in enumerate(rows, 1):
+        nome = _safe(nome)
         medal = {1: '🥇', 2: '🥈', 3: '🥉'}.get(i, f"{i}.")
         linhas.append(f"{medal} {nome} — {v}V {e}E {d}D")
     return "\n".join(linhas)
-
-
-def _safe(nome):
-    return re.sub(r'[*_`\[\]]', '', nome or 'Jogador')[:30]
 
 
 def _novo_token():
@@ -499,7 +496,7 @@ async def callback_damas(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.answer("Abra o placar pelo menu do seu jogo.")
             return
         await query.edit_message_text(
-            _texto_placar(),
+            await asyncio.to_thread(_texto_placar),
             reply_markup=InlineKeyboardMarkup([[
                 InlineKeyboardButton("🔙 Voltar", callback_data=f"dm_{tok}_pback"),
             ]]),

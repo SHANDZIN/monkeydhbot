@@ -1,8 +1,9 @@
 import random
 import os
-import re
+import asyncio
 import time
 from games.scores import register, leaderboard
+from games import safe_name as _safe_nome
 import unicodedata
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
@@ -19,10 +20,6 @@ TEMAS = {
 }
 BASE_FORCA = os.path.dirname(os.path.abspath(__file__))
 DB_FORCA = os.path.join(BASE_FORCA, "forca.db")
-
-
-def _safe_nome(nome):
-    return re.sub(r'[*_`\[\]]', '', nome or 'Jogador')[:30]
 
 
 def aparar_forca():
@@ -220,6 +217,7 @@ def _texto_placar_f():
         return "🏆 **Placar da Forca**\n\nVazio — jogue uma rodada!"
     linhas = ["🏆 **Placar da Forca** _(rodadas vencidas)_\n"]
     for i, (nome, v, _e, _d) in enumerate(rows, 1):
+        nome = _safe_nome(nome)
         medal = {1: '🥇', 2: '🥈', 3: '🥉'}.get(i, f"{i}.")
         linhas.append(f"{medal} {nome} — {v}V")
     return "\n".join(linhas)
@@ -267,7 +265,7 @@ async def cmd_forca(update: Update, context: ContextTypes.DEFAULT_TYPE, query=No
             await query.answer("Continue seu jogo em andamento!", show_alert=True)
         else:
             await update.message.reply_text("⚠️ Você já tem um jogo em andamento!")
-        return
+        return False
 
     if query:
         key = (query.message.chat.id, query.message.message_id)
@@ -385,7 +383,7 @@ async def callback_forca(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         if data == 'f_placar':
             await query.edit_message_text(
-                _texto_placar_f(),
+                await asyncio.to_thread(_texto_placar_f),
                 reply_markup=InlineKeyboardMarkup([[
                     InlineKeyboardButton("🔙 Voltar", callback_data="f_pback"),
                 ]]),

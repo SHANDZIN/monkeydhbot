@@ -1003,7 +1003,15 @@ async def _send_post_media(context, chat_id, status_msg, title, url, items, stop
                         os.remove(path)
         if not paths:
             return False  # Permite tentar yt-dlp quando um CDN expira ou bloqueia.
-        base = truncate_caption(f"✅ **{md_esc((title or 'Mídia')[:200])}**")
+        if not title or title.strip().lower() in ('video', 'vídeo', 'foto', 'fotos', 'mídia', 'midia', 'post'):
+            kinds = {item.kind for item in items}
+            if kinds == {'photo'}:
+                title = 'Foto' if len(items) == 1 else 'Fotos'
+            elif kinds == {'video'}:
+                title = 'Vídeo' if len(items) == 1 else 'Vídeos'
+            else:
+                title = 'Álbum de fotos e vídeos'
+        base = truncate_caption(f"✅ **{md_esc(title[:200])}**")
         sent = []
         try:
             for offset in range(0, len(paths), 10):

@@ -40,6 +40,7 @@ from misc.gsmarena import cmd_gsm, gsm_callback
 from misc.help import cmd_help, help_callback
 from misc.ask import cmd_pergunta, log_ia_config
 from settings import telegram_api_config
+from dispatch import MessageUpdateProcessor
 
 warnings.filterwarnings("ignore", message="Tasks created via `Application.create_task`")
 
@@ -63,6 +64,12 @@ async def system_maintenance():
 
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.message:
+        return
+    if (getattr(context, 'args', None) == ['stickers']
+            and getattr(update.effective_chat, 'type', None) == 'private'):
+        await cmd_kang(update, context)
+        return
     await update.message.reply_text(
         "🐒 <b>MonkeyDhBot</b>\n\n"
         "Baixo vídeos e músicas, copio figurinhas para o seu pacote, "
@@ -172,6 +179,7 @@ def main():
         .token(BOT_TOKEN)
         .connect_timeout(30)
         .read_timeout(30)
+        .concurrent_updates(MessageUpdateProcessor())
         .post_init(on_startup)
         .post_stop(on_shutdown)
         .post_shutdown(on_shutdown)

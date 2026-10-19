@@ -3,6 +3,7 @@ import os
 import re
 import sqlite3
 import logging
+import asyncio
 from telegram import Update
 from telegram.ext import ContextTypes
 from telegram.helpers import escape_markdown
@@ -10,11 +11,16 @@ from telegram.helpers import escape_markdown
 BASE_UTILS = os.path.dirname(os.path.abspath(__file__))
 DB_CLIMA = os.path.join(BASE_UTILS, "clima.db")
 logger = logging.getLogger(__name__)
+_clima_inflight = set()
 
 
 def _db_clima():
-    conn = sqlite3.connect(DB_CLIMA, timeout=15)
-    conn.execute("CREATE TABLE IF NOT EXISTS cfg (chat_id INTEGER PRIMARY KEY, cidade TEXT)")
+    conn = sqlite3.connect(DB_CLIMA, timeout=0.5)
+    try:
+        conn.execute("CREATE TABLE IF NOT EXISTS cfg (chat_id INTEGER PRIMARY KEY, cidade TEXT)")
+    except BaseException:
+        conn.close()
+        raise
     return conn
 
 
@@ -72,7 +78,7 @@ async def clima_texto(cidade):
             cands = [" ".join(palavras[:i]) for i in range(len(palavras), 0, -1)]
             loc = None
             estrangeiro = None
-            for q in cands:
+            for q in cands[:4]:
                 try:
                     g = await client.get(
                         "https://geocoding-api.open-meteo.com/v1/search",
@@ -120,6 +126,24 @@ async def clima_texto(cidade):
 async def cmd_clima(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.message or not update.effective_user:
         return
+    if len(' '.join(context.args or [])) > 120:
+        await update.message.reply_text('Digite uma cidade com até 120 caracteres.')
+        return
+    uid = update.effective_user.id
+    if uid in _clima_inflight:
+        await update.message.reply_text('⛅ Sua consulta anterior ainda está em andamento.')
+        return
+    if len(_clima_inflight) >= 4:
+        await update.message.reply_text('⏳ Estou consultando o clima. Tente novamente em instantes.')
+        return
+    _clima_inflight.add(uid)
+    try:
+        await _cmd_clima(update, context)
+    finally:
+        _clima_inflight.discard(uid)
+
+
+async def _cmd_clima(update, context):
     if not context.args:
         await update.message.reply_text("💡 Use: `/clima São Paulo`")
         return
@@ -137,7 +161,12 @@ async def cmd_clima(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
     if context.args[0].lower() == 'auto':
         if len(context.args) < 2:
-            atual = [c for cid, c in clima_chats() if cid == update.effective_chat.id]
+            try:
+                atual = [c for cid, c in await asyncio.to_thread(clima_chats) if cid == update.effective_chat.id]
+            except sqlite3.Error:
+                logger.exception('Falha ao consultar configuração do clima')
+                await update.message.reply_text('❌ Não consegui consultar a configuração agora. Tente novamente.')
+                return
             await update.message.reply_text(
                 "💡 Use: `/clima auto São Paulo` (posta 07:30, 13:30 e 19:30) ou `/clima off`."
                 + (f"\nAtual: {atual[0]}" if atual else ""))
@@ -146,13 +175,23 @@ async def cmd_clima(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if (await clima_texto(cidade)) is None:
             await update.message.reply_text("❌ Não achei essa cidade.")
             return
-        clima_set(update.effective_chat.id, cidade)
+        try:
+            await asyncio.to_thread(clima_set, update.effective_chat.id, cidade)
+        except sqlite3.Error:
+            logger.exception('Falha ao salvar clima automático')
+            await update.message.reply_text('❌ Não consegui salvar a configuração. Tente novamente em instantes.')
+            return
         await update.message.reply_text(
             f"⛅ Clima automático ligado para *{escape_markdown(cidade)}* (07:30, 13:30, 19:30). `/clima off` desliga.",
             parse_mode='Markdown')
         return
     if context.args[0].lower() == 'off':
-        clima_del(update.effective_chat.id)
+        try:
+            await asyncio.to_thread(clima_del, update.effective_chat.id)
+        except sqlite3.Error:
+            logger.exception('Falha ao desligar clima automático')
+            await update.message.reply_text('❌ Não consegui salvar a configuração. Tente novamente em instantes.')
+            return
         await update.message.reply_text("⛅ Clima automático desligado.")
         return
     t = await clima_texto(" ".join(context.args))
@@ -204,6 +243,16 @@ async def cmd_speed(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     n += len(ch)
             return n
 
+        async def measure(client, url):
+            tasks = [asyncio.create_task(_baixa(client, url)) for _ in range(6)]
+            try:
+                return await _aio.wait_for(_aio.gather(*tasks), timeout=60)
+            finally:
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                await _aio.gather(*tasks, return_exceptions=True)
+
         async with httpx.AsyncClient(timeout=180, limits=httpx.Limits(max_connections=10)) as client:
             await client.get("https://www.google.com/generate_204")
             p0 = _t.time()
@@ -211,11 +260,10 @@ async def cmd_speed(update: Update, context: ContextTypes.DEFAULT_TYPE):
             ping = (_t.time() - p0) * 1000
             t1 = _t.time()
             try:
-                res = await _aio.gather(*[
-                    _baixa(client, "https://cachefly.cachefly.net/100mb.test") for _ in range(6)])
+                res = await measure(client, 'https://cachefly.cachefly.net/100mb.test')
             except Exception:
-                res = await _aio.gather(*[
-                    _baixa(client, "https://speed.cloudflare.com/__down?bytes=50000000") for _ in range(6)])
+                t1 = _t.time()
+                res = await measure(client, 'https://speed.cloudflare.com/__down?bytes=50000000')
             mbps = sum(res) * 8 / max(_t.time() - t1, 0.01) / 1e6
         await status.edit_text(f"🚀 Servidor\n\n⬇️ {mbps:.0f} Mbps\n📶 {ping:.0f} ms", parse_mode='Markdown')
     except Exception:
@@ -223,77 +271,83 @@ async def cmd_speed(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_specs(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not update.effective_user or not _dono(update.effective_user.id):
+    if not update.message or not update.effective_user or not _dono(update.effective_user.id):
         return
     try:
-        import shutil
-        import platform
-        cpu_model = platform.machine()
-        nucleos = threads = 0
-        arm_model = ""
-        try:
-            with open('/proc/cpuinfo') as f:
-                for line in f:
-                    if line.startswith(('model name', 'Hardware', 'Processor')) and cpu_model == platform.machine():
-                        cpu_model = line.split(':', 1)[1].strip()
-                    elif line.startswith('Model') and not arm_model:
-
-                        arm_model = line.split(':', 1)[1].strip()
-                    elif line.startswith('cpu cores') and not nucleos:
-                        nucleos = int(line.split(':')[1])
-                    elif line.startswith('siblings') and not threads:
-                        threads = int(line.split(':')[1])
-        except Exception:
-            pass
-
-
-        if cpu_model in ("aarch64", "arm64", "ARM"):
-            try:
-                import subprocess as _sp
-                r = _sp.run(['lscpu'], capture_output=True, text=True, timeout=5)
-                for ln in (r.stdout or "").splitlines():
-                    if ln.strip().startswith(("Model name:", "Model:")):
-                        cpu_model = ln.split(":", 1)[1].strip()
-                        break
-                else:
-                    if arm_model:
-                        cpu_model = arm_model
-                    else:
-                        cpu_model = "Ampere Neoverse-N1 (ARM)"
-            except Exception:
-                cpu_model = arm_model or "Ampere Neoverse-N1 (ARM)"
-        n_log = os.cpu_count() or 0
-        if nucleos and threads and threads != nucleos:
-            cpu_linha = f"{_curto(cpu_model)} ({nucleos}/{threads})"
-        elif nucleos:
-            cpu_linha = f"{_curto(cpu_model)} ({nucleos})"
-        else:
-            cpu_linha = f"{_curto(cpu_model)} ({n_log})"
-        mem_t = mem_f = 0
-        try:
-            with open('/proc/meminfo') as f:
-                for line in f:
-                    if line.startswith('MemTotal:'):
-                        mem_t = int(line.split()[1]) // 1024
-                    elif line.startswith('MemAvailable:'):
-                        mem_f = int(line.split()[1]) // 1024
-        except Exception:
-            pass
-        up = ''
-        try:
-            with open('/proc/uptime') as f:
-                s = int(float(f.read().split()[0]))
-                up = f"{s // 86400}d {s % 86400 // 3600}h"
-        except Exception:
-            pass
-        du = shutil.disk_usage(os.path.expanduser("~"))
-        free_gb = du.free / (1024**3)
-        disco_txt = f"{free_gb:.1f} GB livres" if free_gb < 10 else f"{free_gb:.0f} GB livres"
-        await update.message.reply_text(
-            "🖥️ Máquina\n\n"
-            f"💻 CPU:  {cpu_linha}\n"
-            + (f"🧠 RAM:  {(mem_t - mem_f) / 1024:.1f}/{mem_t / 1024:.1f} GB em uso\n" if mem_t else "")
-            + f"💾 DISCO: {disco_txt}\n"
-            + (f"⏱️ TEMPO ATIVO: {up}" if up else ""))
+        text = await asyncio.to_thread(_specs_text)
     except Exception:
         await update.message.reply_text("❌ Não consegui ler o hardware.")
+    else:
+        await update.message.reply_text(text)
+
+
+def _specs_text():
+    import shutil
+    import platform
+    cpu_model = platform.machine()
+    nucleos = threads = 0
+    arm_model = ""
+    try:
+        with open('/proc/cpuinfo') as f:
+            for line in f:
+                if line.startswith(('model name', 'Hardware', 'Processor')) and cpu_model == platform.machine():
+                    cpu_model = line.split(':', 1)[1].strip()
+                elif line.startswith('Model') and not arm_model:
+
+                    arm_model = line.split(':', 1)[1].strip()
+                elif line.startswith('cpu cores') and not nucleos:
+                    nucleos = int(line.split(':')[1])
+                elif line.startswith('siblings') and not threads:
+                    threads = int(line.split(':')[1])
+    except Exception:
+        pass
+
+
+    if cpu_model in ("aarch64", "arm64", "ARM"):
+        try:
+            import subprocess as _sp
+            r = _sp.run(['lscpu'], capture_output=True, text=True, timeout=5)
+            for ln in (r.stdout or "").splitlines():
+                if ln.strip().startswith(("Model name:", "Model:")):
+                    cpu_model = ln.split(":", 1)[1].strip()
+                    break
+            else:
+                if arm_model:
+                    cpu_model = arm_model
+                else:
+                    cpu_model = "Ampere Neoverse-N1 (ARM)"
+        except Exception:
+            cpu_model = arm_model or "Ampere Neoverse-N1 (ARM)"
+    n_log = os.cpu_count() or 0
+    if nucleos and threads and threads != nucleos:
+        cpu_linha = f"{_curto(cpu_model)} ({nucleos}/{threads})"
+    elif nucleos:
+        cpu_linha = f"{_curto(cpu_model)} ({nucleos})"
+    else:
+        cpu_linha = f"{_curto(cpu_model)} ({n_log})"
+    mem_t = mem_f = 0
+    try:
+        with open('/proc/meminfo') as f:
+            for line in f:
+                if line.startswith('MemTotal:'):
+                    mem_t = int(line.split()[1]) // 1024
+                elif line.startswith('MemAvailable:'):
+                    mem_f = int(line.split()[1]) // 1024
+    except Exception:
+        pass
+    up = ''
+    try:
+        with open('/proc/uptime') as f:
+            s = int(float(f.read().split()[0]))
+            up = f"{s // 86400}d {s % 86400 // 3600}h"
+    except Exception:
+        pass
+    du = shutil.disk_usage(os.path.expanduser("~"))
+    free_gb = du.free / (1024**3)
+    disco_txt = f"{free_gb:.1f} GB livres" if free_gb < 10 else f"{free_gb:.0f} GB livres"
+    return (
+        "🖥️ Máquina\n\n"
+        f"💻 CPU:  {cpu_linha}\n"
+        + (f"🧠 RAM:  {(mem_t - mem_f) / 1024:.1f}/{mem_t / 1024:.1f} GB em uso\n" if mem_t else "")
+        + f"💾 DISCO: {disco_txt}\n"
+        + (f"⏱️ TEMPO ATIVO: {up}" if up else ""))

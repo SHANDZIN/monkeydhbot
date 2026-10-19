@@ -25,6 +25,7 @@ YOUTUBE_API_KEY = (os.getenv("YOUTUBE_API_KEY") or "").strip().strip("'\"")
 logger = logging.getLogger(__name__)
 
 _SEARCH_TTL = 1800
+_searching = set()
 
 
 def _sweep_searches(user_data):
@@ -124,7 +125,7 @@ async def yt_buscar(query, limite=20):
         results = []
         used_query = query
         last_search_err = None
-        for q in variants:
+        for q in variants[:3]:
             try:
                 if YOUTUBE_API_KEY:
                     try:
@@ -171,8 +172,28 @@ def _watch_url(item):
 
 
 async def cmd_yt(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not update.effective_user:
+    if not update.message or not update.effective_user:
         return
+    query = ' '.join(context.args or [])
+    limit = 2048 if query.startswith('http') else 200
+    if len(query) > limit:
+        await update.message.reply_text(f'Digite uma busca com até {limit} caracteres.')
+        return
+    uid = update.effective_user.id
+    if uid in _searching:
+        await update.message.reply_text('🔍 Sua busca anterior ainda está em andamento.')
+        return
+    if len(_searching) >= 4:
+        await update.message.reply_text('⏳ Estou fazendo outras buscas. Tente novamente em instantes.')
+        return
+    _searching.add(uid)
+    try:
+        await _cmd_yt(update, context)
+    finally:
+        _searching.discard(uid)
+
+
+async def _cmd_yt(update, context):
     user_id = update.effective_user.id
     now = time.time()
 

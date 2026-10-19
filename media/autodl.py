@@ -63,7 +63,7 @@ async def auto_dl(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if (alvo, 'video') in active_downloads:
             await status.edit_text("Já estou baixando esse.")
             return
-        tup = (update, context, alvo, status, 'video', '720', 'video')
+        tup = (update, context, alvo, status, 'video', '720', 'Mídia')
         ctok = uuid.uuid4().hex[:6]
         active_downloads.add((alvo, 'video'))
         cancel_tokens[ctok] = {'job': tup, 'owner': uid}

@@ -63,7 +63,8 @@ async def callback_lobby(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         if act == 'forca':
             from games.forca import cmd_forca
-            await cmd_forca(update, context, query=query)
+            if await cmd_forca(update, context, query=query) is False:
+                return  # O lobby continua utilizável quando já existe outra forca ativa.
         elif act == 'velha':
             from games.velha import cmd_velha
             await cmd_velha(update, context, query=query)

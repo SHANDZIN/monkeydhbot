@@ -10,6 +10,7 @@ from telegram import Update
 from telegram.ext import ContextTypes
 from utils import clima_chats, clima_texto, owner_id
 from diagnostics import redact
+from games import safe_name
 
 BASE_ROT = os.path.dirname(os.path.abspath(__file__))
 DB_ROT = os.path.join(BASE_ROT, "rotina.db")
@@ -74,19 +75,24 @@ async def _restart_process(status, text):
     os.execv(sys.executable, [sys.executable, os.path.join(BASE_ROT, "main.py")])
 
 def _db():
-    conn = sqlite3.connect(DB_ROT, timeout=15)
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS msgs "
-        "(chat_id INTEGER, user_id INTEGER, nome TEXT, dia TEXT, qtd INTEGER DEFAULT 0, "
-        "PRIMARY KEY (chat_id, user_id, dia))")
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS chats "
-        "(chat_id INTEGER PRIMARY KEY, tipo TEXT, titulo TEXT)")
+    conn = sqlite3.connect(DB_ROT, timeout=0.5)
+    try:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS msgs "
+            "(chat_id INTEGER, user_id INTEGER, nome TEXT, dia TEXT, qtd INTEGER DEFAULT 0, "
+            "PRIMARY KEY (chat_id, user_id, dia))")
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS chats "
+            "(chat_id INTEGER PRIMARY KEY, tipo TEXT, titulo TEXT)")
+        conn.execute('CREATE INDEX IF NOT EXISTS msgs_por_dia ON msgs(chat_id, dia)')
+    except BaseException:
+        conn.close()
+        raise
     return conn
 
 
 def _safe(nome):
-    return re.sub(r'[*_`\[\]]', '', nome or 'alguém')[:30]
+    return safe_name(nome, 'alguém')
 
 
 async def contar_msg(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -98,22 +104,26 @@ async def contar_msg(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if chat is None:
             return
         dia = time.strftime('%Y-%m-%d', time.gmtime(time.time() - 3 * 3600))
-        conn = _db()
-        try:
+        await asyncio.to_thread(_registrar_msg, chat.id, chat.type, (chat.title or 'pv')[:60],
+                                msg.from_user.id, _safe(msg.from_user.first_name), dia)
+    except Exception:
+        logger.exception("Falha ao registrar contagem de mensagens")
+
+
+def _registrar_msg(chat_id, tipo, titulo, user_id, nome, dia):
+    conn = _db()
+    try:
+        with conn:
             conn.execute(
                 "INSERT INTO chats (chat_id, tipo, titulo) VALUES (?,?,?) "
                 "ON CONFLICT(chat_id) DO UPDATE SET tipo=excluded.tipo, titulo=excluded.titulo",
-                (chat.id, chat.type, (chat.title or 'pv')[:60]))
+                (chat_id, tipo, titulo))
             conn.execute(
                 "INSERT INTO msgs (chat_id, user_id, nome, dia, qtd) VALUES (?,?,?,?,1) "
-                "ON CONFLICT(chat_id, user_id, dia) DO UPDATE SET "
-                "qtd=qtd+1, nome=excluded.nome",
-                (chat.id, msg.from_user.id, _safe(msg.from_user.first_name), dia))
-            conn.commit()
-        finally:
-            conn.close()
-    except Exception:
-        logger.exception("Falha ao registrar contagem de mensagens")
+                "ON CONFLICT(chat_id, user_id, dia) DO UPDATE SET qtd=qtd+1, nome=excluded.nome",
+                (chat_id, user_id, nome, dia))
+    finally:
+        conn.close()
 
 
 def _top(chat_id, dias, limite=5):
@@ -122,8 +132,10 @@ def _top(chat_id, dias, limite=5):
         desde = time.strftime('%Y-%m-%d', time.gmtime(
             time.time() - 3 * 3600 - max(dias - 1, 0) * 86400))
         return conn.execute(
-            "SELECT nome, SUM(qtd) FROM msgs WHERE chat_id=? AND dia>=? "
-            "GROUP BY user_id ORDER BY SUM(qtd) DESC LIMIT ?",
+            "SELECT (SELECT latest.nome FROM msgs latest WHERE latest.chat_id=m.chat_id "
+            "AND latest.user_id=m.user_id ORDER BY latest.dia DESC LIMIT 1), SUM(m.qtd) "
+            "FROM msgs m WHERE m.chat_id=? AND m.dia>=? "
+            "GROUP BY m.user_id ORDER BY SUM(m.qtd) DESC, m.user_id LIMIT ?",
             (chat_id, desde, limite)).fetchall()
     finally:
         conn.close()
@@ -143,6 +155,7 @@ def _fmt_top(titulo, rows):
         return None
     linhas = [titulo, ""]
     for i, (nome, qtd) in enumerate(rows, 1):
+        nome = _safe(nome)
         medal = {1: '🥇', 2: '🥈', 3: '🥉'}.get(i, f"{i}.")
         linhas.append(f"{medal} {nome} — {qtd} msgs")
     return "\n".join(linhas)
@@ -441,6 +454,17 @@ async def cmd_atualizar(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await status.edit_text(f"❌ Erro: {str(e)[:200]}")
 
 
+def _horario_pendente(hm, horarios):
+    """Tolera até quatro minutos de atraso sem trocar a chave do agendamento."""
+    hour, minute = map(int, hm.split(':'))
+    now = hour * 60 + minute
+    for slot in horarios:
+        hour, minute = map(int, slot.split(':'))
+        if 0 <= now - (hour * 60 + minute) < 5:
+            return slot
+    return None
+
+
 async def rotina_loop(app):
     enviados = set()
     while True:
@@ -452,19 +476,21 @@ async def rotina_loop(app):
             dm = time.gmtime(agora).tm_mday
             bot = app.bot
 
-            if hm in ('12:00', '20:00') and ('dia', dia, hm) not in enviados:
-                enviados.add(('dia', dia, hm))
-                for cid in _chats_grupo():
-                    t = _fmt_top("📊 **Ranking do dia**", _top(cid, 0))
+            slot = _horario_pendente(hm, ('12:00', '20:00'))
+            if slot and ('dia', dia, slot) not in enviados:
+                enviados.add(('dia', dia, slot))
+                for cid in await asyncio.to_thread(_chats_grupo):
+                    t = _fmt_top("📊 **Ranking do dia**", await asyncio.to_thread(_top, cid, 0))
                     if t:
                         try:
                             await bot.send_message(chat_id=cid, text=t, parse_mode='Markdown')
                         except Exception:
                             pass
 
-            if hm in ('07:30', '13:30', '19:30') and ('clima', dia, hm) not in enviados:
-                enviados.add(('clima', dia, hm))
-                for cid, cidade in clima_chats():
+            slot = _horario_pendente(hm, ('07:30', '13:30', '19:30'))
+            if slot and ('clima', dia, slot) not in enviados:
+                enviados.add(('clima', dia, slot))
+                for cid, cidade in await asyncio.to_thread(clima_chats):
                     try:
                         t = await clima_texto(cidade)
                         if t:
@@ -472,7 +498,7 @@ async def rotina_loop(app):
                     except Exception:
                         pass
 
-            if wd == 6 and hm == '22:00' and ('bak', dia) not in enviados:
+            if wd == 6 and _horario_pendente(hm, ('22:00',)) and ('bak', dia) not in enviados:
                 enviados.add(('bak', dia))
                 owner = owner_id()
                 if owner and await _exec_backup(bot, owner):
@@ -481,24 +507,24 @@ async def rotina_loop(app):
                     except Exception:
                         pass
 
-            if wd == 0 and hm == '20:05' and ('sem', dia) not in enviados:
+            if wd == 0 and _horario_pendente(hm, ('20:05',)) and ('sem', dia) not in enviados:
                 enviados.add(('sem', dia))
-                for cid in _chats_grupo():
-                    t = _fmt_top("📊 **Ranking da semana** (últimos 7 dias)", _top(cid, 7))
+                for cid in await asyncio.to_thread(_chats_grupo):
+                    t = _fmt_top("📊 **Ranking da semana** (últimos 7 dias)", await asyncio.to_thread(_top, cid, 7))
                     if t:
                         try:
                             await bot.send_message(chat_id=cid, text=t + "\n\n🏁 O ranking diário continua normalmente todos os dias.", parse_mode='Markdown')
                         except Exception:
                             pass
 
-            if dm == 1 and hm == '20:10' and ('mes', dia) not in enviados:
+            if dm == 1 and _horario_pendente(hm, ('20:10',)) and ('mes', dia) not in enviados:
                 enviados.add(('mes', dia))
-                for cid in _chats_grupo():
-                    t = _fmt_top("📊 **Ranking do mês** (últimos 30 dias)", _top(cid, 30))
-                    tot = _top(cid, 3650, 1)
+                for cid in await asyncio.to_thread(_chats_grupo):
+                    t = _fmt_top("📊 **Ranking do mês** (últimos 30 dias)", await asyncio.to_thread(_top, cid, 30))
+                    tot = await asyncio.to_thread(_top, cid, 3650, 1)
                     if t:
                         if tot:
-                            t += f"\n\n👑 Líder geral: **{tot[0][0]}** ({tot[0][1]} msgs)"
+                            t += f"\n\n👑 Líder geral: **{_safe(tot[0][0])}** ({tot[0][1]} msgs)"
                         try:
                             await bot.send_message(chat_id=cid, text=t, parse_mode='Markdown')
                         except Exception:

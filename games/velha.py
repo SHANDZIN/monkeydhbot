@@ -1,10 +1,11 @@
 """Jogo da velha inline: versus, solo e placar."""
 import os
-import re
+import asyncio
 import time
 import uuid
 import random
 from games.scores import register, leaderboard
+from games import safe_name as _safe
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
 
@@ -23,10 +24,6 @@ BASE_VELHA = os.path.dirname(os.path.abspath(__file__))
 DB_VELHA = os.path.join(BASE_VELHA, "velha.db")
 
 jogos_velha = {}
-
-
-def _safe(nome):
-    return re.sub(r'[*_`\[\]]', '', nome or 'Jogador')[:30]
 
 
 def _novo_token():
@@ -182,6 +179,7 @@ def _texto_placar():
         return "🏆 **Placar da Velha**\n\nVazio — jogue uma partida!"
     linhas = ["🏆 **Placar da Velha**\n"]
     for i, (nome, v, e, d) in enumerate(rows, 1):
+        nome = _safe(nome)
         medal = {1: '🥇', 2: '🥈', 3: '🥉'}.get(i, f"{i}.")
         linhas.append(f"{medal} {nome} — {v}V {e}E {d}D")
     return "\n".join(linhas)
@@ -270,7 +268,7 @@ async def callback_velha(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.answer("Abra o placar pelo menu do seu jogo.")
             return
         await query.edit_message_text(
-            _texto_placar(),
+            await asyncio.to_thread(_texto_placar),
             reply_markup=InlineKeyboardMarkup([[
                 InlineKeyboardButton("🔙 Voltar", callback_data=f"vh_{tok}_pback"),
             ]]),

@@ -29,6 +29,7 @@ MAX_STICKERS = 120
 MAX_INPUT_BYTES = 64 * 1024 * 1024
 MENU_TTL = 600
 _user_operations = {}
+_preparing = 0
 
 
 @asynccontextmanager
@@ -67,7 +68,7 @@ def _kang_tmp_base():
 _KANG_TMP = _kang_tmp_base()
 
 def init_db():
-    conn = sqlite3.connect(DB_PATH, timeout=15)
+    conn = sqlite3.connect(DB_PATH, timeout=0.5)
     cur = conn.cursor()
     cur.execute("""
         CREATE TABLE IF NOT EXISTS packs (
@@ -106,7 +107,7 @@ def init_db():
 
 
 def get_active_pack(user_id: int, pack_type: str):
-    conn = sqlite3.connect(DB_PATH, timeout=15)
+    conn = sqlite3.connect(DB_PATH, timeout=0.5)
     cur = conn.cursor()
     cur.execute("""
         SELECT p.pack_name, p.sticker_count
@@ -123,7 +124,7 @@ def get_active_pack(user_id: int, pack_type: str):
 def save_pack(user_id: int, pack_type: str, pack_name: str, count: int):
     if not _owns_pack(user_id, pack_name):
         raise PermissionError("Pack não pertence a este usuário.")
-    conn = sqlite3.connect(DB_PATH, timeout=15)
+    conn = sqlite3.connect(DB_PATH, timeout=0.5)
     cur = conn.cursor()
     cur.execute("""
         INSERT INTO packs
@@ -136,7 +137,7 @@ def save_pack(user_id: int, pack_type: str, pack_name: str, count: int):
 
 
 def _owner_of_pack(pack_name):
-    with closing(sqlite3.connect(DB_PATH, timeout=15)) as conn:
+    with closing(sqlite3.connect(DB_PATH, timeout=0.5)) as conn:
         row = conn.execute("SELECT user_id FROM pack_owners WHERE pack_name=?",
                            (pack_name,)).fetchone()
     return row[0] if row else None
@@ -148,7 +149,7 @@ def _owns_pack(user_id, pack_name):
 
 def _register_owned_pack(user_id, pack_type, pack_name, count):
     """Só chamar após criar o pack, comprovar nome por ID ou vinculação administrativa."""
-    with closing(sqlite3.connect(DB_PATH, timeout=15)) as conn, conn:
+    with closing(sqlite3.connect(DB_PATH, timeout=0.5)) as conn, conn:
         conn.execute("INSERT OR IGNORE INTO pack_owners VALUES (?, ?)", (pack_name, user_id))
         row = conn.execute("SELECT user_id FROM pack_owners WHERE pack_name=?", (pack_name,)).fetchone()
         if row[0] != user_id:
@@ -160,7 +161,7 @@ def _register_owned_pack(user_id, pack_type, pack_name, count):
 
 
 def get_default_pack(user_id):
-    with closing(sqlite3.connect(DB_PATH, timeout=15)) as conn:
+    with closing(sqlite3.connect(DB_PATH, timeout=0.5)) as conn:
         row = conn.execute(
             "SELECT p.pack_name FROM packs p JOIN pack_owners o ON o.pack_name=p.pack_name AND o.user_id=p.user_id "
             "WHERE p.user_id=? AND p.is_default=1 LIMIT 1", (user_id,)).fetchone()
@@ -168,7 +169,7 @@ def get_default_pack(user_id):
 
 
 def set_default_pack(user_id, name=None):
-    with closing(sqlite3.connect(DB_PATH, timeout=15)) as conn, conn:
+    with closing(sqlite3.connect(DB_PATH, timeout=0.5)) as conn, conn:
         if name:
             row = conn.execute(
                 "SELECT 1 FROM packs p JOIN pack_owners o ON o.pack_name=p.pack_name AND o.user_id=p.user_id "
@@ -182,18 +183,20 @@ def set_default_pack(user_id, name=None):
 
 def _remember_title(name, title):
     if isinstance(title, str) and title.strip():
-        with closing(sqlite3.connect(DB_PATH, timeout=15)) as conn, conn:
+        with closing(sqlite3.connect(DB_PATH, timeout=0.5)) as conn, conn:
             conn.execute("INSERT OR REPLACE INTO pack_titles VALUES (?, ?)", (name, title.strip()[:64]))
 
 
 def _pack_title(name):
-    with closing(sqlite3.connect(DB_PATH, timeout=15)) as conn:
+    with closing(sqlite3.connect(DB_PATH, timeout=0.5)) as conn:
         row = conn.execute("SELECT title FROM pack_titles WHERE pack_name=?", (name,)).fetchone()
     return row[0] if row else name.split("_by_", 1)[0]
 
 
 def resize_static(raw: bytes) -> bytes:
     with Image.open(io.BytesIO(raw)) as source:
+        if source.width * source.height > 40_000_000:
+            raise ValueError('Imagem grande demais para criar figurinha.')
         img = ImageOps.exif_transpose(source).convert("RGBA")
     w, h = img.size
     scale = min(512 / w, 512 / h)
@@ -284,7 +287,7 @@ def _fit_pack_name(prefix, uname, bot_username, index=None):
 
 def del_pack(user_id: int, pack_type: str, pack_name: str):
     try:
-        conn = sqlite3.connect(DB_PATH, timeout=15)
+        conn = sqlite3.connect(DB_PATH, timeout=0.5)
         try:
             conn.execute(
                 "DELETE FROM packs WHERE user_id=? AND pack_type=? AND pack_name=?",
@@ -358,7 +361,7 @@ def _remember_pending(chat_id, msg_id, payload):
 
 async def _sync_user_packs(bot, user, me, pack_type=None, src=None):
     """Valida vínculos seguros; só redescobre nomes legados por ID, nunca pelo sticker de origem."""
-    stored = {n: t for t, n, _c in list_packs(user.id) if pack_type is None or t == pack_type}
+    stored = {n: t for t, n, _c in await asyncio.to_thread(list_packs, user.id) if pack_type is None or t == pack_type}
     rows = list(stored)
 
     async def _check(name):
@@ -366,7 +369,7 @@ async def _sync_user_packs(bot, user, me, pack_type=None, src=None):
             s = await _com_retry(lambda: bot.get_sticker_set(name))
         except Exception as e:
             if _is_not_found_error(e):
-                del_pack(user.id, stored[name], name)
+                await asyncio.to_thread(del_pack, user.id, stored[name], name)
                 return None
             raise
         sts = getattr(s, "stickers", None) or []
@@ -374,8 +377,8 @@ async def _sync_user_packs(bot, user, me, pack_type=None, src=None):
             return None
         if pack_type is not None and not _set_matches_type(s, pack_type):
             return None
-        save_pack(user.id, stored[name], name, len(sts))
-        _remember_title(name, getattr(s, "title", None))
+        await asyncio.to_thread(save_pack, user.id, stored[name], name, len(sts))
+        await asyncio.to_thread(_remember_title, name, getattr(s, "title", None))
         return (name, len(sts))
 
     valid = []
@@ -415,8 +418,8 @@ async def _sync_user_packs(bot, user, me, pack_type=None, src=None):
         if pack_type is not None and not _set_matches_type(s, pack_type):
             return None
         kind = _sticker_kind(sts[0]) if sts else (pack_type or "static")
-        _register_owned_pack(user.id, kind, name, len(sts))
-        _remember_title(name, getattr(s, "title", None))
+        await asyncio.to_thread(_register_owned_pack, user.id, kind, name, len(sts))
+        await asyncio.to_thread(_remember_title, name, getattr(s, "title", None))
         return (name, len(sts))
 
     found = await asyncio.gather(*[_probe(p) for p in uniq], return_exceptions=True)
@@ -470,7 +473,7 @@ async def _create_new(bot, user, me, pack_type: str, emoji, mk, title=None):
 
 async def _create_new_locked(bot, user, me, pack_type: str, emoji, mk, title=None):
     """Cria um pack por ID imutável; ele pode conter os três formatos de figurinha."""
-    known = {n.lower() for _t, n, _c in list_packs(user.id)}
+    known = {n.lower() for _t, n, _c in await asyncio.to_thread(list_packs, user.id)}
     if len(known) >= MAX_PACKS:
         raise ValueError("max_packs")
     uname = str(user.id)
@@ -510,7 +513,7 @@ async def _create_new_locked(bot, user, me, pack_type: str, emoji, mk, title=Non
         if name in seen or name.lower() in known:
             continue
         seen.add(name)
-        owner = _owner_of_pack(name)
+        owner = await asyncio.to_thread(_owner_of_pack, name)
         if owner is not None and owner != user.id:
             continue
         # CreateNewStickerSet informa se o nome está ocupado. Evita uma
@@ -522,8 +525,8 @@ async def _create_new_locked(bot, user, me, pack_type: str, emoji, mk, title=Non
                     or _is_full_error(e)):
                 continue
             raise
-        _register_owned_pack(user.id, pack_type, name, 1)
-        _remember_title(name, base_title if title or num == 0 else f"{base_title[:58]} {num + 1}")
+        await asyncio.to_thread(_register_owned_pack, user.id, pack_type, name, 1)
+        await asyncio.to_thread(_remember_title, name, base_title if title or num == 0 else f"{base_title[:58]} {num + 1}")
         return name
     return None
 
@@ -545,7 +548,7 @@ def _prepared_input(payload, emojis=None):
 
 async def _save_prepared(bot, user, name, payload):
     # Valide o proprietário antes de qualquer consulta ou gravação remota.
-    if not _owns_pack(user.id, name):
+    if not await asyncio.to_thread(_owns_pack, user.id, name):
         raise PermissionError("Pack não pertence a este usuário.")
     pack = await _com_retry(lambda: bot.get_sticker_set(name))
     stickers = getattr(pack, "stickers", None) or []
@@ -567,17 +570,17 @@ async def _save_prepared(bot, user, name, payload):
                 raise
             await _com_retry(lambda: bot.add_sticker_to_set(
                 user_id=user.id, name=name, sticker=_prepared_input(payload, ["😄"])))
-    kind = next((t for t, n, _c in list_packs(user.id) if n.lower() == name.lower()), payload["pack_type"])
+    kind = next((t for t, n, _c in await asyncio.to_thread(list_packs, user.id) if n.lower() == name.lower()), payload["pack_type"])
     # Não perca o vínculo nem o padrão se a atualização da contagem falhar.
     count = previous_count + (not already)
     try:
         updated = await bot.get_sticker_set(name)
         count = len(getattr(updated, "stickers", None) or [])
-        _remember_title(name, getattr(updated, "title", None))
+        await asyncio.to_thread(_remember_title, name, getattr(updated, "title", None))
     except NetworkError as error:
         logger.warning("Não consegui atualizar a contagem do pack: %s", error)
-    save_pack(user.id, kind, name, count)
-    _remember_title(name, getattr(pack, "title", None))
+    await asyncio.to_thread(save_pack, user.id, kind, name, count)
+    await asyncio.to_thread(_remember_title, name, getattr(pack, "title", None))
     return already
 
 
@@ -630,8 +633,10 @@ async def _show_panel(status, payload, packs, full=False, page=0):
     payload.update(packs=packs, full=full, page=page)
     message = getattr(status, "message", None) or status
     _remember_pending(message.chat_id, message.message_id, payload)
-    await _edit_kang(status, _panel_text(payload, page), parse_mode="HTML",
-                     disable_web_page_preview=True, reply_markup=_panel_keyboard(payload, page))
+    text = await asyncio.to_thread(_panel_text, payload, page)
+    keyboard = await asyncio.to_thread(_panel_keyboard, payload, page)
+    await _edit_kang(status, text, parse_mode="HTML",
+                     disable_web_page_preview=True, reply_markup=keyboard)
 
 
 async def _edit_kang(status, text, **kwargs):
@@ -670,6 +675,22 @@ async def _kang_error(status, error, bot=None):
 
 
 async def cmd_kang(update: Update, context: ContextTypes.DEFAULT_TYPE, *, create_only=False):
+    global _preparing
+    message = update.message
+    user = getattr(message, 'from_user', None)
+    if not message or not user or getattr(message, 'sender_chat', None):
+        return
+    if _preparing >= 4:
+        await message.reply_text('⏳ Estou preparando outras figurinhas. Tente novamente em instantes.')
+        return
+    _preparing += 1
+    try:
+        await _cmd_kang(update, context, create_only=create_only)
+    finally:
+        _preparing -= 1
+
+
+async def _cmd_kang(update, context, *, create_only=False):
     msg = update.message
     if not msg or not msg.from_user or getattr(msg, "sender_chat", None):
         return
@@ -775,7 +796,7 @@ async def _route_prepared(status, user, bot, me, payload):
             logger.exception("Não consegui consultar os packs")
         await status.edit_text("❌ Não consegui consultar seus packs agora. Tente /kang novamente em alguns instantes.")
         return
-    default = get_default_pack(user.id)
+    default = await asyncio.to_thread(get_default_pack, user.id)
     target = next((name for name, _count in packs if name == default), None)
     if not target and len(packs) == 1:
         target = packs[0][0]
@@ -797,7 +818,7 @@ async def _route_prepared(status, user, bot, me, payload):
 
 
 def list_packs(user_id: int):
-    conn = sqlite3.connect(DB_PATH, timeout=15)
+    conn = sqlite3.connect(DB_PATH, timeout=0.5)
     try:
         return conn.execute(
             "SELECT p.pack_type, p.pack_name, p.sticker_count FROM packs p "
@@ -849,8 +870,8 @@ async def _cmd_vincular(msg, context):
             await msg.reply_text("❌ Pack vazio ou formato não suportado.")
             return
         kind = _sticker_kind(stickers[0])
-        _register_owned_pack(uid, kind, name, len(stickers))
-        _remember_title(name, getattr(pack, "title", None))
+        await asyncio.to_thread(_register_owned_pack, uid, kind, name, len(stickers))
+        await asyncio.to_thread(_remember_title, name, getattr(pack, "title", None))
         await msg.reply_text(f"✅ Pack vinculado ao usuário {uid}. Use /kang novamente.")
     except PermissionError:
         await msg.reply_text("❌ Esse pack já está vinculado a outro usuário.")
@@ -889,7 +910,7 @@ KANG_CREATION_REPLIES = KangCreationReplyFilter()
 
 
 async def _start_creation(status, user, payload):
-    if len({n for _t, n, _c in list_packs(user.id)}) >= MAX_PACKS:
+    if len({n for _t, n, _c in await asyncio.to_thread(list_packs, user.id)}) >= MAX_PACKS:
         raise ValueError("max_packs")
     message = getattr(status, "message", None) or status
     if not payload.get("pack_type"):
@@ -1047,7 +1068,7 @@ async def _callback_kang_locked(update: Update, context: ContextTypes.DEFAULT_TY
         return
     if mode == "default" and action == "none":
         pending_kang.pop(key, None)
-        set_default_pack(user.id)
+        await asyncio.to_thread(set_default_pack, user.id)
         await query.answer()
         await _edit_kang(query, "✅ Pack padrão removido. Com vários packs, o /kang vai mostrar a escolha.")
         return
@@ -1067,7 +1088,7 @@ async def _callback_kang_locked(update: Update, context: ContextTypes.DEFAULT_TY
         await query.answer("Opção inválida. Use /kang novamente.", show_alert=True)
         return
     name = packs[index][0]
-    if not _owns_pack(user.id, name):
+    if not await asyncio.to_thread(_owns_pack, user.id, name):
         pending_kang.pop(key, None)
         await query.answer("Esse pack não está vinculado a você.", show_alert=True)
         await _edit_kang(query, "❌ Pack não autorizado. Use /kang novamente.")
@@ -1080,8 +1101,9 @@ async def _callback_kang_locked(update: Update, context: ContextTypes.DEFAULT_TY
             if len(getattr(pack, "stickers", None) or []) >= MAX_STICKERS:
                 await _show_panel(query, payload, packs, full=True)
                 return
-            set_default_pack(user.id, name)
-            await _edit_kang(query, f"⭐ Pack padrão: <b>{html.escape(_pack_title(name))}</b>.",
+            await asyncio.to_thread(set_default_pack, user.id, name)
+            title = await asyncio.to_thread(_pack_title, name)
+            await _edit_kang(query, f"⭐ Pack padrão: <b>{html.escape(title)}</b>.",
                              parse_mode="HTML", reply_markup=_done_kb(name))
         else:
             await _edit_kang(query, "🦹‍♂️ Roubando figurinha...")

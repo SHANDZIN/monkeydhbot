@@ -284,6 +284,9 @@ async def gsm_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.answer()
         return
     if action == "gsm_p":
+        if entry.get('_busy'):
+            await query.answer('Aguarde a ficha que está sendo carregada.')
+            return
         try:
             page = int(arg)
         except (ValueError, TypeError):
@@ -295,6 +298,13 @@ async def gsm_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             pass
         await query.answer()
     elif action == "gsm_d":
+        uid = query.from_user.id
+        if entry.get('_busy') or uid in _inflight:
+            await query.answer('A ficha anterior ainda está sendo carregada.')
+            return
+        if len(_inflight) >= 4:
+            await query.answer('Estou consultando outros aparelhos. Tente novamente em instantes.')
+            return
         try:
             idx = int(arg)
             if idx < 0:
@@ -303,15 +313,24 @@ async def gsm_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except (ValueError, TypeError, IndexError, KeyError):
             await query.answer("❌ Opção expirada. Manda um !d novo.", show_alert=True)
             return
-        await query.answer()
+        entry['_busy'] = True
+        _inflight.add(uid)
         try:
+            await query.answer()
             dev = await fetch_device(dev_id)
+            if _searches.get(sid) is not entry:
+                return  # Fechar durante a consulta não pode recriar o painel.
             await query.edit_message_text(format_specs(dev), parse_mode='HTML')
         except Exception as e:
             logger.exception("Falha ao abrir especificações pelo botão")
+            if _searches.get(sid) is not entry:
+                return
             kb, _ = _keyboard(entry["results"], int(owner), sid, idx // PER_PAGE + 1)
             await query.edit_message_text(
                 f"❌ Erro ao abrir specs: {str(e)[:100]}. Tente novamente.",
                 reply_markup=kb)
             return
+        finally:
+            _inflight.discard(uid)
+            entry.pop('_busy', None)
         _searches.pop(sid, None)
