@@ -39,6 +39,7 @@ from utils import cmd_clima, cmd_speed, cmd_specs
 from misc.gsmarena import cmd_gsm, gsm_callback
 from misc.help import cmd_help, help_callback
 from misc.ask import cmd_pergunta, log_ia_config
+from misc.books import cmd_livro, books_callback
 from settings import telegram_api_config
 from dispatch import MessageUpdateProcessor
 
@@ -221,6 +222,8 @@ def main():
     app.add_handler(CallbackQueryHandler(help_callback, pattern=r"^help_"))
     app.add_handler(CommandHandler("yt", cmd_yt, block=False))
     app.add_handler(CommandHandler("pergunta", cmd_pergunta, block=False))
+    app.add_handler(CommandHandler("livro", cmd_livro, block=False))
+    app.add_handler(CallbackQueryHandler(books_callback, pattern=r"^bk:", block=False))
     app.add_handler(CallbackQueryHandler(gsm_callback, pattern=r"^gsm_", block=False))
     app.add_handler(CallbackQueryHandler(youtube_button_handler,
                                         pattern=r"^(?:noop$|(?:nav|back|cancel|ask_v|dl_a|dl_v|dl_pl|ytx):)",

@@ -33,7 +33,13 @@ TOPICS = {
         "A resposta inclui fontes. Se o dono ativou a IA, ela ajuda a resumir a pesquisa.")),
 }
 
-ORDER = ("yt", "kang", "jogar", "d", "pergunta")
+TOPICS['livro'] = ('Livros', (
+    '<b>/livro título ou autor</b> — busca livros e mostra os formatos disponíveis.\n\n'
+    'Ex.: <code>/livro Dom Casmurro</code>\n'
+    'Escolha uma edição para receber PDF/EPUB quando houver download liberado pela fonte. '
+    'Outros títulos mostram o link do catálogo e opções de leitura.'))
+
+ORDER = ("yt", "kang", "jogar", "d", "pergunta", "livro")
 
 FOOTER = "\n\n➕ <b>/clima cidade</b> tempo • <b>/pergunta</b> pesquisa"
 

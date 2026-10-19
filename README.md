@@ -57,6 +57,12 @@ Com a API local ativa, os vídeos são enviados na resolução escolhida, sem re
 
 Para clima automático, use `/clima auto cidade` ou `/clima off`. Em grupos, apenas administradores e o dono do bot podem alterar essa configuração; `/clima cidade` continua disponível para todos.
 
+### Livros
+
+Use `/livro título ou autor`. A busca consulta o catálogo em português do Project Gutenberg, a Open Library e o Google Livros. O bot envia PDF/EPUB quando a fonte disponibiliza um arquivo para download público; nos demais casos, mostra o link da edição. Os arquivos têm limite de 32 MB, são removidos após o envio e podem ser reenviados pelo cache de IDs do Telegram.
+
+Não exige IA nem chave. Se o Google Livros atingir a cota pública, as outras fontes continuam funcionando. Opcionalmente, configure `GOOGLE_BOOKS_API_KEY` com uma chave de projeto que tenha a Books API ativada. O catálogo em português é guardado no banco de cache para evitar downloads repetidos; o primeiro carregamento pode levar alguns segundos.
+
 ### Pesquisa com IA opcional
 
 Use `/pergunta o que é cromossomos?`. A pesquisa consulta Wikipédia e DuckDuckGo e inclui links das fontes, sem precisar de chave.
