@@ -200,7 +200,7 @@ class PhotoDownloadTests(unittest.IsolatedAsyncioTestCase):
         media = bot.send_media_group.call_args.kwargs["media"]
         self.assertEqual(len(media), 2)
         self.assertTrue(all(item.media.filename.endswith(".jpg") for item in media))
-        cache.assert_called_once_with("https://instagram.com/p/ABC", ["one", "two"], "photo_album")
+        cache.assert_called_once_with("https://instagram.com/p/ABC", ["one", "two"], "photo_album", title='Fotos')
         status.delete.assert_awaited_once()
         stop.assert_called_once()
 

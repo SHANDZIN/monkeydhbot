@@ -38,6 +38,21 @@ def image_blob():
 
 
 class NativeParserTests(unittest.TestCase):
+    def test_instagram_owner_survives_for_reel_photo_and_carousel(self):
+        for node in ({'is_video': True, 'video_url': IG + '1.mp4'},
+                     {'display_url': IG + '1.jpg'},
+                     {'carousel_media': [{'display_url': IG + '1.jpg'}, {'is_video': True, 'video_url': IG + '2.mp4'}]}):
+            node.update(shortcode='ABC', owner={'username': 'criissrubia_'})
+            media = social.parse_post_media(page(node), URL)
+            self.assertTrue(media)
+            self.assertTrue(all(m.author == 'criissrubia_' for m in media))
+
+    def test_embed_fallback_keeps_author_without_an_extra_request(self):
+        content = (f'<a class="UsernameText">criissrubia_</a><div data-media-type="GraphImage">'
+                   f'<img class="ContentPhoto" src="{IG}1.jpg"></div>')
+        self.assertEqual(social.parse_post_media(content, URL),
+                         [social.PostMedia('photo', IG + '1.jpg', 'criissrubia_')])
+
     def test_yt_dlp_album_fallback_preserves_items_and_avoids_silent_dash(self):
         info = {'entries': [{'ext': 'jpg', 'url': IG + '1.jpg'},
                             {'formats': [{'ext': 'mp4', 'url': IG + 'mute.mp4', 'height': 1080,
@@ -211,6 +226,30 @@ class NativeSendTests(unittest.IsolatedAsyncioTestCase):
         return patch.object(dl.httpx, 'AsyncClient',
                             side_effect=lambda **kw: Client(transport=httpx.MockTransport(respond), **kw))
 
+    async def test_photo_and_video_restore_author_and_both_times(self):
+        for kind, label in (('video', 'Video'), ('photo', 'Foto')):
+            clock = [100.0]
+            message = NS(caption=f'✅ {label} by criissrubia_\n⏱️ ⬇️ 3s', caption_entities=[], edit_caption=AsyncMock(),
+                         photo=[NS(file_id='photo')], video=NS(file_id='video'))
+            async def download(client, item, url, path):
+                Path(path).write_bytes(b'media')
+                clock[0] += 3
+            async def upload(**kw):
+                self.assertEqual(kw['caption'], f'✅ **{label} by criissrubia\\_**\n⏱️ ⬇️ 3s')
+                self.assertNotIn('reply_markup', kw)
+                clock[0] += 1
+                return message
+            bot = NS(send_photo=AsyncMock(side_effect=upload), send_video=AsyncMock(side_effect=upload))
+            with self.subTest(kind=kind), patch.object(dl, 'time', NS(time=lambda: clock[0])), \
+                    patch.object(dl, '_download_post_item', side_effect=download), \
+                    patch.object(dl, 'send_with_retry', side_effect=self.send), \
+                    patch.object(fastpath, 'set_cached') as cache:
+                await dl._send_post_media(NS(bot=bot), 1, NS(delete=AsyncMock()), 'video', URL,
+                                          [social.PostMedia(kind, IG + 'file', 'criissrubia_')], Mock())
+            message.edit_caption.assert_awaited_once_with(
+                f'✅ {label} by criissrubia_\n⏱️ ⬇️ 3s • ⬆️ 1s', caption_entities=[])
+            self.assertEqual(cache.call_args.kwargs['title'], f'{label} by criissrubia_')
+
     async def test_local_server_reads_reel_file_without_multipart_upload(self):
         from urllib.parse import unquote, urlparse
         paths = []
@@ -221,7 +260,7 @@ class NativeSendTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(path.is_file())
             paths.append(path)
             self.assertNotIn('reply_markup', kw)
-            self.assertEqual(kw['caption'], '✅ **Vídeo**')
+            self.assertRegex(kw['caption'], r'^✅ \*\*Vídeo\*\*\n⏱️ ⬇️ \d+s$')
             return NS(video=NS(file_id='video'))
         bot = NS(local_mode=True, base_url='http://127.0.0.1:8081/botTEST', send_video=AsyncMock(side_effect=send_video))
         with self.transport(lambda request: httpx.Response(200, content=b'mp4')), \
@@ -284,7 +323,7 @@ class NativeSendTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([m.type for m in media], [m.kind for m in items[:10]])
         self.assertTrue(all(m.media.input_file_content.closed for m in media))
         bot.send_photo.assert_awaited_once()
-        cache.assert_called_once_with(URL, [[m.kind, str(i)] for i, m in enumerate(items)], 'media_album')
+        cache.assert_called_once_with(URL, [[m.kind, str(i)] for i, m in enumerate(items)], 'media_album', title='Álbum de fotos e vídeos')
         stop.assert_called_once()
         status.delete.assert_awaited_once()
 
@@ -356,6 +395,28 @@ class NativeSendTests(unittest.IsolatedAsyncioTestCase):
 
 
 class NativeCacheTests(unittest.IsolatedAsyncioTestCase):
+    async def test_cached_photo_video_and_album_keep_author_without_old_timings(self):
+        for kind, ids in (('photo', 'photo'), ('media_album', [['video', 'video']]),
+                          ('photo_album', ['one', 'two'])):
+            message = NS(caption='✅ Foto by criissrubia_\n⏱️ ⬇️ 0s', caption_entities=[], edit_caption=AsyncMock())
+            msg = NS(chat_id=1, reply_photo=AsyncMock(return_value=message), reply_video=AsyncMock(return_value=message),
+                     reply_media_group=AsyncMock(return_value=[message, NS()]))
+            async def send(factory, *args):
+                return await factory()
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as td, \
+                    patch.object(fastpath, 'DB_PATH', str(Path(td, 'cache.db'))), \
+                    patch.object(dl, 'send_with_retry', side_effect=send):
+                fastpath.set_cached(URL, ids, kind, title='Foto by criissrubia_')
+                self.assertEqual(fastpath.get_cached_kind(URL, 'social_title'), 'Foto by criissrubia_')
+                self.assertTrue(await fastpath.try_fast_send(msg, URL))
+            if kind == 'photo_album':
+                caption = msg.reply_media_group.call_args.kwargs['media'][0].caption
+            else:
+                method = msg.reply_photo if kind == 'photo' else msg.reply_video
+                caption = method.call_args.kwargs['caption']
+            self.assertEqual(caption, '✅ **Foto by criissrubia\\_**\n⏱️ ⬇️ 0s')
+            self.assertIn(' • ⬆️ ', message.edit_caption.call_args.args[0])
+
     async def test_cache_io_does_not_block_the_event_loop(self):
         loop_thread = threading.get_ident()
         threads = []
@@ -388,10 +449,17 @@ class NativeCacheTests(unittest.IsolatedAsyncioTestCase):
             return await factory()
         with tempfile.TemporaryDirectory() as td, patch.object(fastpath, 'DB_PATH', str(Path(td, 'cache.db'))), \
                 patch.object(dl, 'send_with_retry', side_effect=send):
-            fastpath.set_cached(URL, items, 'media_album')
+            fastpath.set_cached(URL, items, 'media_album', title='Álbum de fotos e vídeos')
             self.assertEqual(fastpath.get_cached_kind(URL, 'media_album'), items)
             self.assertTrue(await fastpath.try_fast_send(msg, URL))
         self.assertEqual([m.type for m in msg.reply_media_group.call_args.kwargs['media']], ['photo', 'video'])
+
+    async def test_legacy_cache_without_author_metadata_is_refreshed(self):
+        msg = NS(chat_id=1, reply_photo=AsyncMock())
+        with tempfile.TemporaryDirectory() as td, patch.object(fastpath, 'DB_PATH', str(Path(td, 'cache.db'))):
+            fastpath.set_cached(URL, 'legacy-photo', 'photo')
+            self.assertFalse(await fastpath.try_fast_send(msg, URL))
+        msg.reply_photo.assert_not_awaited()
 
     async def test_local_album_and_legacy_partial_video_cache_are_not_reused(self):
         with tempfile.TemporaryDirectory() as td, patch.object(fastpath, 'DB_PATH', str(Path(td, 'cache.db'))):

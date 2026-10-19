@@ -23,6 +23,11 @@ UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari
 class PostMedia:
     kind: str
     url: str
+    author: str = ''
+
+
+def _author_name(value):
+    return ' '.join(html.unescape(value).split())[:80] if isinstance(value, str) else ''
 
 
 def _cdn_url(value, domains):
@@ -210,6 +215,8 @@ def _instagram_media(roots, code):
             children = (candidate.get("edge_sidecar_to_children") or {}).get("edges") or []
             items = ([e.get("node", {}) for e in children] if children
                      else candidate.get("carousel_media") or [candidate])
+            owner = candidate.get('owner') or candidate.get('user') or {}
+            author = _author_name(owner.get('username')) if isinstance(owner, dict) else ''
             media = []
             for item in items:
                 video = (item.get("is_video") or item.get("media_type") == 2
@@ -224,7 +231,7 @@ def _instagram_media(roots, code):
                         best = max(candidates, key=lambda c: (c.get("width") or c.get("config_width") or 0)
                                    * (c.get("height") or c.get("config_height") or 0))
                         direct = best.get("url") or best.get("src")
-                media.append(PostMedia(kind, media_url(direct, "instagram", kind)))
+                media.append(PostMedia(kind, media_url(direct, "instagram", kind), author))
             if any(m.url for m in media):
                 return media
     return []
@@ -235,17 +242,22 @@ def parse_post_media(page, url):
     if site not in ("instagram", "facebook", "x") or kind is None:
         return []
     soup = BeautifulSoup(page, "html.parser")
+    author = ''
+    if site == 'instagram':
+        owner = soup.select_one('meta[property="instapp:owner_user_name"]')
+        username = soup.select_one('.UsernameText, a.Username')
+        author = _author_name(owner.get('content') if owner else username.get_text() if username else '')
     if site == "instagram" and kind in ("post", "video"):
         code = urlparse(url).path.strip("/").split("/")[-1]
         media = _instagram_media(_json_roots(soup), code)
         if media:
-            return media
+            return [PostMedia(m.kind, m.url, m.author or author) for m in media]
         # O fallback só é foto quando o próprio embed declara GraphImage.
         if soup.select_one('[data-media-type="GraphImage"]'):
             for image in soup.select('img.EmbeddedMediaImage, [class^="Content"] img, img[class^="Content"]'):
                 direct = _image_url(image.get("src"), site)
                 if direct:
-                    return [PostMedia("photo", direct)]
+                    return [PostMedia("photo", direct, author)]
         # Se era um reel sem dados, não usar a foto de capa como resultado.
         if kind == "video":
             return []
@@ -257,8 +269,10 @@ def parse_post_media(page, url):
                                ("browser_native_hd_url", "browser_native_sd_url", "playable_url")
                                if media_url(node.get(key), site, "video")), "")
                 if direct:
-                    return [PostMedia("video", direct)]
-    return [PostMedia("photo", u) for u in parse_post_images(page, url, limit=50)]
+                    owner = node.get('owner') or node.get('author') or {}
+                    author = _author_name(owner.get('username') or owner.get('name')) if isinstance(owner, dict) else ''
+                    return [PostMedia("video", direct, author)]
+    return [PostMedia("photo", u, author) for u in parse_post_images(page, url, limit=50)]
 
 
 def parse_post_images(page, url, limit=10):
@@ -402,6 +416,7 @@ def _x_post_media(data, tid):
         items = [dict(m, type="photo") for m in payload.get("photos", [])]
         items += [dict(m, type="video") for m in payload.get("videos", [])]
     result = []
+    author = _author_name((tweet.get('author') or {}).get('screen_name') or tweet.get('user_screen_name'))
     for item in items:
         kind = "photo" if item.get("type") in ("photo", "image") else "video"
         direct = item.get("url")
@@ -410,7 +425,7 @@ def _x_post_media(data, tid):
                     and media_url(v.get("url"), "x", "video")]
         if kind == "video" and variants:
             direct = max(variants, key=lambda v: v.get("bitrate") or 0).get("url")
-        result.append(PostMedia(kind, media_url(direct, "x", kind)))
+        result.append(PostMedia(kind, media_url(direct, "x", kind), author))
     return result if any(m.url for m in result) else []
 
 
@@ -433,10 +448,11 @@ async def _fetch_post_media(url):
             response = await _bounded_response(client, "POST", "https://tikwm.com/api/", data={"url": url, "hd": "1"})
             response.raise_for_status()
             data = response.json().get("data") or {}
+            author = _author_name((data.get('author') or {}).get('unique_id'))
             if data.get("images"):
-                return [PostMedia("photo", media_url(u, site, "photo")) for u in data["images"]]
+                return [PostMedia("photo", media_url(u, site, "photo"), author) for u in data["images"]]
             direct = media_url(data.get("hdplay") or data.get("play"), site, "video")
-            return [PostMedia("video", direct)] if direct else []
+            return [PostMedia("video", direct, author)] if direct else []
 
         targets = [url]
         if site == "instagram" and kind in ("post", "video"):

@@ -61,6 +61,8 @@ def get_cached(url):
 
 
 def _cache_key(url, kind, resolution=None):
+    if kind == 'social_title':
+        return json.dumps([url, kind])
     if kind == 'media_album':
         return json.dumps([url, kind, 'local' if USE_LOCAL_API else 'cloud', 'v1'])
     if kind == "audio":
@@ -75,7 +77,8 @@ def _cache_key(url, kind, resolution=None):
     return url
 
 
-def set_cached(url, file_id, kind="video", resolution=None):
+def set_cached(url, file_id, kind="video", resolution=None, *, title=None):
+    title_key = _cache_key(url, 'social_title')
     url = _cache_key(url, kind, resolution)
     try:
         if kind in ('photo_album', 'media_album'):
@@ -90,6 +93,9 @@ def set_cached(url, file_id, kind="video", resolution=None):
                 "kind=excluded.kind, ts=excluded.ts",
                 (url, file_id, kind, time.time()),
             )
+            if title is not None:
+                conn.execute('INSERT OR REPLACE INTO cache (url, file_id, kind, ts) VALUES (?,?,?,?)',
+                             (title_key, str(title)[:200], 'social_title', time.time()))
             conn.commit()
         finally:
             conn.close()
@@ -232,15 +238,30 @@ async def try_fast_send(msg, url):
     """Tenta enviar sem baixar. Retorna True se resolveu (cache ou URL direta)."""
     from telegram import InputMediaPhoto, InputMediaVideo
     from telegram.constants import ParseMode
-    from media.downloader import send_with_retry
+    from media.downloader import send_with_retry, md_esc, _marca_tempo
+    from media.social import platform
 
     async def send(factory, what):
-        return await send_with_retry(factory, msg.chat_id, what)
+        started = time.time()
+        result = await send_with_retry(factory, msg.chat_id, what)
+        messages = result if isinstance(result, (list, tuple)) else [result]
+        if messages and isinstance(getattr(messages[0], 'caption', None), str) and '⏱️' in messages[0].caption:
+            await _marca_tempo(messages[0], started, 0)
+        return result
 
     def read_cache():
-        return get_cached(url), get_cached_kind(url, 'media_album'), get_cached_kind(url, 'video')
+        return (get_cached(url), get_cached_kind(url, 'media_album'), get_cached_kind(url, 'video'),
+                get_cached_kind(url, 'social_title'))
 
-    cached, album, video_id = await asyncio.to_thread(read_cache)
+    cached, album, video_id, title = await asyncio.to_thread(read_cache)
+    if not title and platform(url) in ('instagram', 'facebook', 'x', 'tiktok'):
+        return False
+
+    def caption(kind, count=1):
+        label = ('Foto' if count == 1 else 'Fotos') if kind == 'photo' else (
+            ('Vídeo' if count == 1 else 'Vídeos') if kind == 'video' else 'Álbum de fotos e vídeos')
+        return f'✅ **{md_esc(title or label)}**\n⏱️ ⬇️ 0s'
+
     if album:
         try:
             for offset in range(0, len(album), 10):
@@ -248,12 +269,19 @@ async def try_fast_send(msg, url):
                 if len(batch) == 1:
                     kind, fid = batch[0]
                     if kind == 'photo':
-                        await send(lambda fid=fid: msg.reply_photo(photo=fid), 'reenvio foto')
+                        await send(lambda fid=fid: msg.reply_photo(photo=fid, caption=caption('photo'), parse_mode='Markdown'), 'reenvio foto')
                     else:
-                        await send(lambda fid=fid: msg.reply_video(video=fid, supports_streaming=True), 'reenvio vídeo')
+                        await send(lambda fid=fid: msg.reply_video(video=fid, supports_streaming=True,
+                                                                  caption=caption('video'), parse_mode='Markdown'), 'reenvio vídeo')
                 else:
-                    media = [(InputMediaPhoto(media=fid) if kind == 'photo' else
-                              InputMediaVideo(media=fid, supports_streaming=True)) for kind, fid in batch]
+                    kinds = {kind for kind, _ in album}
+                    album_kind = next(iter(kinds)) if len(kinds) == 1 else 'mixed'
+                    media = []
+                    for i, (kind, fid) in enumerate(batch):
+                        kw = dict(media=fid, caption=caption(album_kind, len(album)) if i == 0 else None,
+                                  parse_mode='Markdown')
+                        media.append(InputMediaPhoto(**kw) if kind == 'photo' else
+                                     InputMediaVideo(**kw, supports_streaming=True))
                     await send(lambda media=media: msg.reply_media_group(media=media), 'reenvio álbum')
             return True
         except Exception:
@@ -267,12 +295,14 @@ async def try_fast_send(msg, url):
         file_id, kind = cached
         try:
             if kind == "photo":
-                await send(lambda: msg.reply_photo(photo=file_id), 'reenvio foto')
+                await send(lambda: msg.reply_photo(photo=file_id, caption=caption('photo'), parse_mode='Markdown'), 'reenvio foto')
             elif kind == "photo_album":
                 await send(lambda: msg.reply_media_group(
-                    media=[InputMediaPhoto(media=fid) for fid in file_id]), 'reenvio álbum')
+                    media=[InputMediaPhoto(media=fid, caption=caption('photo', len(file_id)) if i == 0 else None,
+                                           parse_mode='Markdown') for i, fid in enumerate(file_id)]), 'reenvio álbum')
             else:
-                await send(lambda: msg.reply_video(video=file_id, supports_streaming=True),
+                await send(lambda: msg.reply_video(video=file_id, supports_streaming=True,
+                                                   caption=caption('video'), parse_mode='Markdown'),
                            'reenvio vídeo')
             return True
         except Exception:
@@ -280,7 +310,6 @@ async def try_fast_send(msg, url):
 
 
     # A extração nativa identifica fotos e carrosséis sem repetir o yt-dlp.
-    from media.social import platform
     if platform(url) in ("instagram", "facebook", "x", "tiktok"):
         return False
 

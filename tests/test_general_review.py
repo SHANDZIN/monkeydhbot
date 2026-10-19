@@ -133,7 +133,7 @@ class CaptionTests(unittest.IsolatedAsyncioTestCase):
                 caption = method.call_args.kwargs['caption']
             else:
                 caption = bot.send_media_group.call_args.kwargs['media'][0].caption
-            self.assertEqual(caption, f'✅ **{expected}**')
+            self.assertRegex(caption, rf'^✅ \*\*{expected}\*\*\n⏱️ ⬇️ \d+s$')
 
 
 class ScoreAndRoutineTests(unittest.IsolatedAsyncioTestCase):

@@ -894,6 +894,7 @@ def _metadata_post_media(info, url):
     site = platform(url)
     for entry in entries:
         entry = entry or {}
+        author = entry.get('uploader_id') or entry.get('uploader') or info.get('uploader_id') or info.get('uploader') or ''
         if _entry_has_video(entry):
             candidates = [f for f in entry.get('formats', [])
                           if f.get('vcodec') not in (None, 'none')
@@ -901,10 +902,10 @@ def _metadata_post_media(info, url):
                           and f.get('ext') == 'mp4' and media_url(f.get('url'), site, 'video')]
             best = max(candidates, key=lambda f: (f.get('height') or 0, f.get('tbr') or 0)) if candidates else {}
             direct = best.get('url') or (entry.get('url') if entry.get('acodec') != 'none' else '')
-            items.append(PostMedia('video', media_url(direct, site, 'video')))
+            items.append(PostMedia('video', media_url(direct, site, 'video'), author))
         else:
             photos = _collect_photo_urls(entry)
-            items.append(PostMedia('photo', media_url(photos[0], site, 'photo') if photos else ''))
+            items.append(PostMedia('photo', media_url(photos[0], site, 'photo') if photos else '', author))
     return items
 
 
@@ -973,12 +974,13 @@ def _validate_post_video(path):
         raise ValueError('O CDN não retornou um vídeo válido')
 
 
-async def _send_post_media(context, chat_id, status_msg, title, url, items, stop_action):
+async def _send_post_media(context, chat_id, status_msg, title, url, items, stop_action, *, started_at=None):
     """Preserva a ordem de carrosséis, dividindo em grupos de até dez mídias."""
     from telegram import InputFile, InputMediaPhoto, InputMediaVideo
     from contextlib import ExitStack
     if not items:
         return False
+    started_at = time.time() if started_at is None else started_at
     # Só o servidor na mesma máquina pode ler os arquivos temporários diretamente.
     bot = getattr(context, 'bot', None)
     local_paths = (USE_LOCAL_API and getattr(bot, 'local_mode', False) is True
@@ -1007,7 +1009,14 @@ async def _send_post_media(context, chat_id, status_msg, title, url, items, stop
                 title = 'Vídeo' if len(items) == 1 else 'Vídeos'
             else:
                 title = 'Álbum de fotos e vídeos'
-        base = truncate_caption(f"✅ **{md_esc(title[:200])}**")
+        author = ' '.join(str(next((item.author for item in items if item.author), '')).split())[:80]
+        if author:
+            kinds = {item.kind for item in items}
+            label = ('Foto' if len(items) == 1 else 'Fotos') if kinds == {'photo'} else (
+                ('Video' if len(items) == 1 else 'Vídeos') if kinds == {'video'} else 'Álbum de fotos e vídeos')
+            title = f'{label} by {author}'
+        t_dl = max(0, time.time() - started_at)
+        base = truncate_caption(f"✅ **{md_esc(title[:200])}**\n⏱️ ⬇️ {t_dl:.0f}s")
         sent = []
         try:
             for offset in range(0, len(paths), 10):
@@ -1048,7 +1057,11 @@ async def _send_post_media(context, chat_id, status_msg, title, url, items, stop
                                 message = await context.bot.send_video(video=item.media, supports_streaming=True, **kw)
                             return [message]
                         return await context.bot.send_media_group(chat_id=chat_id, media=media)
-                sent.extend(await send_with_retry(send_batch, chat_id, 'envio mídia social'))
+                upload_started = time.time()
+                messages = await send_with_retry(send_batch, chat_id, 'envio mídia social')
+                sent.extend(messages)
+                if messages:
+                    await _marca_tempo(messages[0], upload_started, 0)
             if len(paths) < len(items):
                 await edit_status(status_msg, f"⚠️ Enviei {len(paths)} de {len(items)} mídias. "
                                   "Alguns itens estão indisponíveis ou excedem o limite de envio.")
@@ -1063,9 +1076,9 @@ async def _send_post_media(context, chat_id, status_msg, title, url, items, stop
                 if len(ids) == len(items):
                     if all(kind == 'photo' for kind, _ in ids) and len(ids) <= 10:
                         await asyncio.to_thread(set_cached, url, ids[0][1] if len(ids) == 1 else [fid for _, fid in ids],
-                                                'photo' if len(ids) == 1 else 'photo_album')
+                                                'photo' if len(ids) == 1 else 'photo_album', title=title)
                     else:
-                        await asyncio.to_thread(set_cached, url, ids, 'media_album')
+                        await asyncio.to_thread(set_cached, url, ids, 'media_album', title=title)
                 try:
                     await status_msg.delete()
                 except Exception:
@@ -1247,7 +1260,7 @@ async def _process_download(update, context, url, status_msg, mode, resolution,
 
     if mode == 'video' and platform(url) in ('instagram', 'facebook', 'x', 'tiktok'):
         items = await fetch_post_media(url)
-        if items and await _send_post_media(context, chat_id, status_msg, title_hint, url, items, stop_action):
+        if items and await _send_post_media(context, chat_id, status_msg, title_hint, url, items, stop_action, started_at=t0):
             return
 
     with tempfile.TemporaryDirectory(prefix='bot-download-', dir=_TMP_BASE) as tmpdir:
