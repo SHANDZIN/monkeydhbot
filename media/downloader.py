@@ -19,7 +19,7 @@ import subprocess
 import threading as _th
 import concurrent.futures
 from asyncio import Queue
-from media.social import (PostMedia, fetch_post_images, fetch_post_media, media_url,
+from media.social import (PostAccessError, PostMedia, fetch_post_images, fetch_post_media, media_url,
                           platform, post_kind, UA as _UA_EMBED)
 from settings import telegram_api_config
 
@@ -1259,7 +1259,18 @@ async def _process_download(update, context, url, status_msg, mode, resolution,
         return
 
     if mode == 'video' and platform(url) in ('instagram', 'facebook', 'x', 'tiktok'):
-        items = await fetch_post_media(url)
+        try:
+            items = await fetch_post_media(url)
+        except PostAccessError as error:
+            logger.warning('Post bloqueado pela plataforma | site=%s | motivo=%s', platform(url), error.reason)
+            text = ('📸 Esse post possui restrição de idade no Instagram e não foi liberado para download sem login.'
+                    if error.reason == 'age_restricted' else
+                    '📸 O Instagram restringiu o acesso a esse post e não liberou a mídia na consulta sem login.')
+            try:
+                await edit_status(status_msg, text)
+            finally:
+                stop_action()
+            return
         if items and await _send_post_media(context, chat_id, status_msg, title_hint, url, items, stop_action, started_at=t0):
             return
 

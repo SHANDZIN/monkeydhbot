@@ -83,6 +83,42 @@ class NativeParserTests(unittest.TestCase):
         self.assertEqual(media, [social.PostMedia('video', IG + '1.mp4')])
         self.assertEqual(social._instagram_media([{'recommended': data['data']['xdt_shortcode_media']}], 'ABC'), [])
 
+    def test_modern_logged_out_product_preserves_reel_photo_and_carousel(self):
+        for product, kinds in (({'media_type': 2, 'video_versions': [{'url': IG + '1.mp4'}]}, ['video']),
+                               ({'media_type': 1, 'image_versions2': {'candidates': [{'url': IG + '1.jpg'}]}}, ['photo']),
+                               ({'carousel_media': [{'display_url': IG + '1.jpg'},
+                                                     {'media_type': 2, 'video_versions': [{'url': IG + '2.mp4'}]}]},
+                                ['photo', 'video'])):
+            product['user'] = {'username': 'author_'}
+            data = {'data': {'xig_polaris_media': {'code': 'ABC', 'if_not_gated_logged_out': product}}}
+            media = social.parse_post_media('<script>' + json.dumps(data) + '</script>', URL)
+            self.assertEqual([m.kind for m in media], kinds)
+            self.assertTrue(all(m.url and m.author == 'author_' for m in media))
+
+    def test_age_gate_is_explicit_and_never_downloads_cover(self):
+        data = {'data': {'xig_polaris_media': {'code': 'ABC', 'if_not_gated_logged_out': None,
+                 'gating_ruling': {'gating_type': 3, 'title': 'Age-restricted content',
+                                  'description': 'This content is age-restricted based on your age or account settings.'}}}}
+        content = '<script>' + json.dumps(data) + f'</script><meta property="og:image" content="{IG}cover.jpg">'
+        with self.assertRaises(social.PostAccessError) as error:
+            social.parse_post_media(content, URL)
+        self.assertEqual(error.exception.reason, 'age_restricted')
+        data['data']['xig_polaris_media']['code'] = 'OTHER'
+        self.assertEqual(social._instagram_media([data], 'ABC'), [])
+
+    def test_generic_gate_is_not_confused_with_age_and_unknown_gate_allows_fallback(self):
+        node = {'code': 'ABC', 'if_not_gated_logged_out': None,
+                'gating_ruling': {'title': 'Page unavailable'}}
+        with self.assertRaises(social.PostAccessError) as error:
+            social._instagram_media([{'xig_polaris_media': node}], 'ABC')
+        self.assertEqual(error.exception.reason, 'restricted')
+        node['gating_ruling'] = {'title': '', 'description': ''}
+        self.assertEqual(social._instagram_media([{'xig_polaris_media': node}], 'ABC'), [])
+
+    def test_modern_product_from_a_different_post_is_ignored(self):
+        node = {'code': 'ABC', 'if_not_gated_logged_out': {'code': 'OTHER', 'display_url': IG + '1.jpg'}}
+        self.assertEqual(social._instagram_media([{'xig_polaris_media': node}], 'ABC'), [])
+
     def test_mismatched_shortcode_and_avatars_are_ignored(self):
         self.assertEqual(social.parse_post_media(page({'shortcode': 'OTHER', 'display_url': IG + '1.jpg'}), URL), [])
         self.assertEqual(social.parse_post_media(f'<img class="Avatar" src="{IG}avatar.jpg">', URL), [])
@@ -146,6 +182,19 @@ class NativeRequestTests(unittest.IsolatedAsyncioTestCase):
     def transport(self, respond):
         return patch.object(social.httpx, 'AsyncClient',
                             side_effect=lambda **kw: Client(transport=httpx.MockTransport(respond), **kw))
+
+    async def test_restricted_page_stops_before_redundant_queries(self):
+        requests = []
+        def respond(request):
+            requests.append(request)
+            if '/embed/' in request.url.path:
+                return httpx.Response(200, text='<html>embed</html>')
+            data = {'data': {'xig_polaris_media': {'code': 'ABC', 'if_not_gated_logged_out': None,
+                                                 'gating_ruling': {'title': 'Age-restricted content'}}}}
+            return httpx.Response(200, text='<script>' + json.dumps(data) + '</script>')
+        with self.transport(respond), self.assertRaises(social.PostAccessError):
+            await social.fetch_post_media(URL)
+        self.assertEqual([r.method for r in requests], ['GET', 'GET'])
 
     async def test_embed_succeeds_without_yt_dlp_or_personal_cookies(self):
         requests = []
@@ -225,6 +274,20 @@ class NativeSendTests(unittest.IsolatedAsyncioTestCase):
     def transport(self, respond):
         return patch.object(dl.httpx, 'AsyncClient',
                             side_effect=lambda **kw: Client(transport=httpx.MockTransport(respond), **kw))
+
+    async def test_access_restriction_is_explained_without_yt_dlp_or_photo_retries(self):
+        stop = Mock()
+        with patch.object(dl, 'fetch_post_media', AsyncMock(side_effect=social.PostAccessError('age_restricted'))), \
+                patch.object(dl, '_extract_info_async', AsyncMock()) as extract, \
+                patch.object(dl, '_send_post_photos', AsyncMock()) as photos, \
+                patch.object(dl, 'edit_status', AsyncMock()) as edit, \
+                self.assertLogs(dl.logger, level='WARNING') as logs:
+            await dl._process_download(NS(effective_chat=NS(id=1)), NS(), URL, NS(), 'video', '720', 'video', stop)
+        extract.assert_not_awaited()
+        photos.assert_not_awaited()
+        stop.assert_called_once()
+        self.assertIn('restrição de idade', edit.call_args.args[1])
+        self.assertTrue(all('ERROR' not in line for line in logs.output))
 
     async def test_photo_and_video_restore_author_and_both_times(self):
         for kind, label in (('video', 'Video'), ('photo', 'Foto')):

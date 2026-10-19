@@ -26,6 +26,12 @@ class PostMedia:
     author: str = ''
 
 
+class PostAccessError(Exception):
+    def __init__(self, reason):
+        self.reason = reason
+        super().__init__(reason)
+
+
 def _author_name(value):
     return ' '.join(html.unescape(value).split())[:80] if isinstance(value, str) else ''
 
@@ -206,12 +212,24 @@ def _json_roots(soup):
 def _instagram_media(roots, code):
     for root in roots:
         for node in _walk(root):
-            candidate = node.get("shortcode_media") or node.get("xdt_shortcode_media")
+            candidate = node.get("shortcode_media") or node.get("xdt_shortcode_media") or node.get('xig_polaris_media')
             if not isinstance(candidate, dict):
                 candidate = node
             identity = candidate.get("shortcode") or candidate.get("code")
             if identity != code and not (identity is None and candidate is not node):
                 continue
+            if 'if_not_gated_logged_out' in candidate:
+                product = candidate.get('if_not_gated_logged_out')
+                if not isinstance(product, dict):
+                    ruling = candidate.get('gating_ruling') or {}
+                    reason = ' '.join(str(ruling.get(k) or '') for k in ('title', 'description')).lower()
+                    if reason.strip():
+                        raise PostAccessError('age_restricted' if re.search(r'\bage\b|\bidade\b', reason) else 'restricted')
+                    continue
+                product_code = product.get('code') or product.get('shortcode')
+                if product_code is not None and product_code != code:
+                    continue
+                candidate = product
             children = (candidate.get("edge_sidecar_to_children") or {}).get("edges") or []
             items = ([e.get("node", {}) for e in children] if children
                      else candidate.get("carousel_media") or [candidate])
@@ -482,6 +500,8 @@ async def fetch_post_media(url):
     """Extrai fotos e vídeos na ordem do post; yt-dlp continua como alternativa."""
     try:
         return await asyncio.wait_for(_fetch_post_media(url), timeout=30)
-    except (httpx.HTTPError, ValueError, TypeError, AttributeError, asyncio.TimeoutError):
-        logger.warning("Extração direta indisponível para %s; tentando downloader", platform(url))
+    except (httpx.HTTPError, ValueError, TypeError, AttributeError, asyncio.TimeoutError) as error:
+        reason = (f'HTTP {error.response.status_code}' if isinstance(error, httpx.HTTPStatusError)
+                  else type(error).__name__)
+        logger.warning("Extração direta indisponível para %s; tentando downloader | motivo=%s", platform(url), reason)
         return []
