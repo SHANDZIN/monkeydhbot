@@ -30,8 +30,6 @@ _sessions = {}
 _busy = set()
 _recent = {}
 _catalog_lock = asyncio.Lock()
-_library_lock = asyncio.Lock()
-_library_next = 0.0
 _google_until = 0.0
 _catalog = ([], 0.0)
 _queries = {}
@@ -82,8 +80,7 @@ def _allowed_url(value, *, download=False):
 
 async def _read(client, url, limit, params=None):
     for _ in range(5):
-        if not _allowed_url(url, download=True) and url not in (CATALOG, 'https://openlibrary.org/search.json',
-                                                              'https://www.googleapis.com/books/v1/volumes'):
+        if not _allowed_url(url, download=True) and url not in (CATALOG, 'https://www.googleapis.com/books/v1/volumes'):
             raise ValueError('Endereço de livro inválido')
         async with client.stream('GET', url, params=params, follow_redirects=False) as response:
             if response.is_redirect:
@@ -136,32 +133,12 @@ async def _gutenberg(client, query):
         return [book for book in _catalog[0] if _score(query, book) >= 0.65]
 
 
-async def _openlibrary(client, query):
-    global _library_next
-    # Uma consulta por segundo, inclusive entre buscas de usuários diferentes.
-    async with _library_lock:
-        await asyncio.sleep(max(0, _library_next - time.monotonic()))
-        _library_next = time.monotonic() + 1.1
-        raw = await _read(client, 'https://openlibrary.org/search.json', 2 * 1024 * 1024,
-                          {'q': query, 'limit': 12, 'lang': 'pt',
-                           'fields': 'key,title,author_name,language,ebook_access'})
-    books = []
-    for row in json.loads(raw).get('docs', []):
-        key = row.get('key', '')
-        if not re.fullmatch(r'/works/OL\d+W', key):
-            continue
-        languages = row.get('language') or []
-        books.append(dict(title=_clean(row.get('title')), author=_clean(', '.join(row.get('author_name') or [])),
-                          language='pt' if 'por' in languages else _clean(', '.join(languages[:3]), 25),
-                          source='Open Library', page='https://openlibrary.org' + key, formats={}))
-    return books
-
-
 async def _google(client, query):
     global _google_until
     if time.monotonic() < _google_until:
         return []
-    params = {'q': query, 'maxResults': 10, 'langRestrict': 'pt', 'printType': 'books', 'country': 'BR'}
+    params = {'q': query, 'maxResults': 10, 'langRestrict': 'pt', 'printType': 'books', 'country': 'BR',
+              'filter': 'free-ebooks'}
     if key := (os.getenv('GOOGLE_BOOKS_API_KEY') or '').strip():
         params['key'] = key
     try:
@@ -175,15 +152,16 @@ async def _google(client, query):
         info, access = row.get('volumeInfo') or {}, row.get('accessInfo') or {}
         formats = {}
         # isAvailable também pode indicar uma edição paga; não basta para liberar o envio.
-        if (access.get('publicDomain') is True or access.get('accessViewStatus') == 'FULL_PUBLIC_DOMAIN') and not (
-                access.get('downloadAccess') or {}).get('restricted'):
+        free = (access.get('publicDomain') is True or access.get('accessViewStatus') == 'FULL_PUBLIC_DOMAIN'
+                or (row.get('saleInfo') or {}).get('saleability') == 'FREE' and access.get('viewability') == 'ALL_PAGES')
+        if free and not (access.get('downloadAccess') or {}).get('restricted'):
             for fmt in ('pdf', 'epub'):
                 entry = access.get(fmt) or {}
                 direct = _allowed_url(entry.get('downloadLink'), download=True)
                 if entry.get('isAvailable') and direct:
                     formats[fmt] = direct
         page = _allowed_url(info.get('previewLink') or info.get('infoLink'))
-        if page:
+        if page and formats:
             books.append(dict(title=_clean(info.get('title')), author=_clean(', '.join(info.get('authors') or [])),
                               language=_clean(info.get('language'), 25), source='Google Livros', page=page, formats=formats))
     return books
@@ -201,11 +179,11 @@ async def search_books(query):
             logger.warning('livro: fonte %s indisponível', source.__name__)
             return [], True
     async with httpx.AsyncClient(timeout=httpx.Timeout(12, connect=5), headers=HEADERS) as client:
-        results = await asyncio.gather(*(fetch(source, client) for source in (_gutenberg, _openlibrary, _google)))
+        results = await asyncio.gather(*(fetch(source, client) for source in (_gutenberg, _google)))
     merged = {}
     for books, _ in results:
         for book in books:
-            if _score(query, book) < 0.65:
+            if not book['formats'] or _score(query, book) < 0.65:
                 continue
             key = (_norm(book['title']), _norm(book['author']))
             if key not in merged or len(book['formats']) > len(merged[key]['formats']):
@@ -230,9 +208,9 @@ def _sweep():
 
 
 def _list(sid, session):
-    rows, lines = [], ['📚 <b>Livros encontrados</b>\n']
+    rows, lines = [], ['📚 <b>Livros gratuitos para baixar</b>\n']
     for i, book in enumerate(session['books']):
-        availability = ' / '.join(fmt.upper() for fmt in book['formats']) or 'Consulta / amostra'
+        availability = ' / '.join(fmt.upper() for fmt in book['formats'])
         lines.append(f"<b>{i + 1}. {html.escape(book['title'][:100])}</b>\n"
                      f"{html.escape(book['author'][:100] or 'Autor não informado')} • {html.escape(availability)}\n")
         rows.append([Button(f"{i + 1}. {book['title'][:45]}", callback_data=f'bk:{sid}:view:{i}')])
@@ -248,7 +226,7 @@ def _detail(sid, session, index):
     rows = [row for row in rows if row]
     rows.append([Button('🔗 Ver na fonte', url=book['page'])])
     rows.append([Button('🔙 Voltar', callback_data=f'bk:{sid}:back'), Button('❌ Fechar', callback_data=f'bk:{sid}:close')])
-    available = 'Escolha o formato para receber o arquivo.' if book['formats'] else 'Sem arquivo gratuito disponível nas fontes consultadas. Veja a edição e as opções de leitura na fonte.'
+    available = 'Escolha o formato para receber o arquivo gratuitamente.' if book['formats'] else 'Download gratuito indisponível. Faça uma nova busca.'
     text = (f"📖 <b>{html.escape(book['title'])}</b>\n👤 {html.escape(book['author'] or 'Autor não informado')}\n"
             f"🌐 {html.escape(book['language'] or 'Idioma não informado')} • {html.escape(book['source'])}\n\n{available}")
     return text, InlineKeyboardMarkup(rows)
@@ -272,11 +250,11 @@ async def cmd_livro(update, context):
     _busy.add(uid)
     _recent[uid] = time.monotonic()
     try:
-        message = await update.message.reply_text('📚 Buscando livros…')
+        message = await update.message.reply_text('📚 Buscando livros gratuitos…')
         books, failed = await search_books(query)
         if not books:
-            await message.edit_text('📚 Não encontrei o título nas fontes disponíveis. Algumas fontes estão fora do ar; tente novamente mais tarde.' if failed else
-                                    '📚 Não encontrei esse título ou autor. Tente outro nome.')
+            await message.edit_text('📚 Não encontrei download gratuito nas fontes disponíveis. Algumas fontes estão indisponíveis; tente novamente mais tarde.' if failed else
+                                    '📚 Não encontrei download gratuito desse livro. Tente outro título ou autor.')
             return
         sid = uuid.uuid4().hex[:12]
         session = dict(uid=uid, chat=message.chat_id, message=message.message_id, ts=time.monotonic(), books=books, failed=failed)

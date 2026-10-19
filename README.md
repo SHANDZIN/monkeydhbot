@@ -59,9 +59,9 @@ Para clima automático, use `/clima auto cidade` ou `/clima off`. Em grupos, ape
 
 ### Livros
 
-Use `/livro título ou autor`. A busca consulta o catálogo em português do Project Gutenberg, a Open Library e o Google Livros. O bot envia PDF/EPUB quando a fonte disponibiliza um arquivo para download público; nos demais casos, mostra o link da edição. Os arquivos têm limite de 32 MB, são removidos após o envio e podem ser reenviados pelo cache de IDs do Telegram.
+Use `/livro título ou autor`. A busca consulta o catálogo em português do Project Gutenberg e os livros gratuitos do Google Livros. Só aparecem resultados com PDF/EPUB disponível para download público; quando não houver arquivo gratuito, o bot informa isso. Os arquivos têm limite de 32 MB, são removidos após o envio e podem ser reenviados pelo cache de IDs do Telegram.
 
-Não exige IA nem chave. Se o Google Livros atingir a cota pública, as outras fontes continuam funcionando. Opcionalmente, configure `GOOGLE_BOOKS_API_KEY` com uma chave de projeto que tenha a Books API ativada. O catálogo em português é guardado no banco de cache para evitar downloads repetidos; o primeiro carregamento pode levar alguns segundos.
+Não exige IA nem chave. Se o Google Livros atingir a cota pública, o Gutenberg continua funcionando. Opcionalmente, configure `GOOGLE_BOOKS_API_KEY` com uma chave de projeto que tenha a Books API ativada. O catálogo em português é guardado no banco de cache para evitar downloads repetidos; o primeiro carregamento pode levar alguns segundos.
 
 ### Pesquisa com IA opcional
 

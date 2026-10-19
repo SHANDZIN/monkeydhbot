@@ -34,10 +34,10 @@ TOPICS = {
 }
 
 TOPICS['livro'] = ('Livros', (
-    '<b>/livro título ou autor</b> — busca livros e mostra os formatos disponíveis.\n\n'
+    '<b>/livro título ou autor</b> — busca livros gratuitos para baixar.\n\n'
     'Ex.: <code>/livro Dom Casmurro</code>\n'
-    'Escolha uma edição para receber PDF/EPUB quando houver download liberado pela fonte. '
-    'Outros títulos mostram o link do catálogo e opções de leitura.'))
+    'Escolha uma edição para receber PDF/EPUB gratuitamente. '
+    'Só aparecem resultados com arquivo disponível para download.'))
 
 ORDER = ("yt", "kang", "jogar", "d", "pergunta", "livro")
 

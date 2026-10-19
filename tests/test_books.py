@@ -80,7 +80,7 @@ class ParserTests(unittest.TestCase):
         self.assertIn('&lt;script&gt;', text)
         self.assertNotIn('<script>', text)
         self.assertNotIn('⬇️', ' '.join(b.text for row in keyboard.inline_keyboard for b in row))
-        self.assertIn('Sem arquivo gratuito', text)
+        self.assertIn('Download gratuito indisponível', text)
 
     def test_expired_sessions_and_cooldowns_are_bounded(self):
         now = time.monotonic()
@@ -96,8 +96,7 @@ class ParserTests(unittest.TestCase):
 class SourceTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.patches = [patch.object(bk, '_google_until', 0), patch.object(bk, '_queries', {}),
-                        patch.object(bk, '_catalog', ([], 0)), patch.object(bk, '_library_next', 0),
-                        patch.object(bk, '_catalog_lock', asyncio.Lock()), patch.object(bk, '_library_lock', asyncio.Lock())]
+                        patch.object(bk, '_catalog', ([], 0)), patch.object(bk, '_catalog_lock', asyncio.Lock())]
         for p in self.patches:
             p.start()
             self.addCleanup(p.stop)
@@ -127,9 +126,18 @@ class SourceTests(unittest.IsolatedAsyncioTestCase):
                         'pdf': {'isAvailable': True, 'downloadLink': PDF}}):
             data['items'].append({'volumeInfo': {'title': 'Livro', 'previewLink': 'https://books.google.com/books?id=ABC'},
                                   'accessInfo': access})
-        async with Client(transport=httpx.MockTransport(lambda r: httpx.Response(200, json=data))) as client:
+        for visibility in ('ALL_PAGES', 'PARTIAL'):
+            data['items'].append({'volumeInfo': {'title': 'Livro gratuito da editora',
+                                                 'previewLink': 'https://books.google.com/books?id=ABC'},
+                                  'saleInfo': {'saleability': 'FREE'},
+                                  'accessInfo': {'viewability': visibility,
+                                                 'pdf': {'isAvailable': True, 'downloadLink': PDF}}})
+        def respond(request):
+            self.assertEqual(request.url.params['filter'], 'free-ebooks')
+            return httpx.Response(200, json=data)
+        async with Client(transport=httpx.MockTransport(respond)) as client:
             books = await bk._google(client, 'livro')
-        self.assertEqual([bool(b['formats']) for b in books], [True, True, False, False, False])
+        self.assertEqual([b['formats'] for b in books], [{'pdf': PDF}, {'epub': EPUB}, {'pdf': PDF}])
 
     async def test_google_quota_failure_backs_off_without_logging_key(self):
         with patch.dict('os.environ', {'GOOGLE_BOOKS_API_KEY': 'secret-test'}), \
@@ -143,8 +151,7 @@ class SourceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_sources_fail_independently_and_queries_are_cached(self):
         with patch.object(bk, '_gutenberg', AsyncMock(return_value=[book()])) as gutenberg, \
-                patch.object(bk, '_openlibrary', AsyncMock(side_effect=httpx.ConnectError('offline'))), \
-                patch.object(bk, '_google', AsyncMock(return_value=[book('Outro livro')])):
+                patch.object(bk, '_google', AsyncMock(side_effect=httpx.ConnectError('offline'))):
             books, failed = await bk.search_books('dom casmurro')
             self.assertTrue(failed)
             self.assertEqual([b['title'] for b in books], ['Dom Casmurro'])
@@ -159,23 +166,19 @@ class SourceTests(unittest.IsolatedAsyncioTestCase):
             read.assert_not_awaited()
 
     async def test_original_title_is_ranked_before_extended_summaries(self):
-        original = book('As 48 leis do poder', {})
-        summary = book('Resumo estendido de As 48 leis do poder baseado no livro de Robert Greene', {})
+        original = book('As 48 leis do poder')
+        summary = book('Resumo estendido de As 48 leis do poder baseado no livro de Robert Greene')
         with patch.object(bk, '_gutenberg', AsyncMock(return_value=[])), \
-                patch.object(bk, '_openlibrary', AsyncMock(return_value=[summary, original])), \
-                patch.object(bk, '_google', AsyncMock(return_value=[])):
+                patch.object(bk, '_google', AsyncMock(return_value=[summary, original])):
             results, _ = await bk.search_books('48 leis do poder')
         self.assertEqual(results[0], original)
 
-    async def test_openlibrary_is_metadata_only_even_when_scan_is_public(self):
-        data = {'docs': [{'key': '/works/OL1W', 'title': '48 leis do poder', 'author_name': ['Robert Greene'],
-                          'language': ['por'], 'ebook_access': 'public', 'ia': ['unknown-scan']},
-                         {'key': '//evil.org/book', 'title': 'Bad'}]}
-        async with Client(transport=httpx.MockTransport(lambda r: httpx.Response(200, json=data))) as client:
-            books = await bk._openlibrary(client, '48 leis do poder')
-        self.assertEqual(len(books), 1)
-        self.assertEqual(books[0]['formats'], {})
-        self.assertEqual(books[0]['page'], 'https://openlibrary.org/works/OL1W')
+    async def test_search_never_lists_metadata_or_samples_without_free_file(self):
+        with patch.object(bk, '_gutenberg', AsyncMock(return_value=[book()])), \
+                patch.object(bk, '_google', AsyncMock(return_value=[book('Dom Casmurro: amostra', {})])):
+            books, failed = await bk.search_books('dom casmurro')
+        self.assertFalse(failed)
+        self.assertEqual(books, [book()])
 
 
 class PanelTests(unittest.IsolatedAsyncioTestCase):
@@ -250,7 +253,7 @@ class PanelTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(bk, 'search_books', AsyncMock(return_value=([book()], False))):
             await bk.cmd_livro(update, NS(args=['Dom', 'Casmurro']))
         sid = next(iter(bk._sessions))
-        self.assertIn('Livros encontrados', message.edit_text.call_args.args[0])
+        self.assertIn('Livros gratuitos', message.edit_text.call_args.args[0])
         cb_update, query = self.query()
         query.data = f'bk:{sid}:view:0'
         await bk.books_callback(cb_update, NS())
@@ -274,6 +277,17 @@ class PanelTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(NetworkError):
             await bk.cmd_livro(update, NS(args=['dom casmurro']))
         self.assertEqual(bk._busy, set())
+
+    async def test_no_free_file_is_reported_without_a_catalog_panel(self):
+        for failed in (False, True):
+            message = NS(edit_text=AsyncMock())
+            update = NS(effective_user=NS(id=1), message=NS(reply_text=AsyncMock(return_value=message)))
+            with self.subTest(failed=failed), patch.object(bk, '_recent', {}), \
+                    patch.object(bk, 'search_books', AsyncMock(return_value=([], failed))):
+                await bk.cmd_livro(update, NS(args=['48', 'leis', 'do', 'poder']))
+            self.assertIn('download gratuito', message.edit_text.call_args.args[0])
+            self.assertNotIn('reply_markup', message.edit_text.call_args.kwargs)
+            self.assertEqual(bk._sessions, {})
 
 
 class DownloadTests(unittest.IsolatedAsyncioTestCase):
