@@ -27,11 +27,15 @@ USE_LOCAL_API, _, _ = telegram_api_config()
 
 
 def _db():
-    conn = sqlite3.connect(DB_PATH, timeout=15)
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS cache "
-        "(url TEXT PRIMARY KEY, file_id TEXT, kind TEXT, ts REAL)"
-    )
+    conn = sqlite3.connect(DB_PATH, timeout=0.25)
+    try:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS cache "
+            "(url TEXT PRIMARY KEY, file_id TEXT, kind TEXT, ts REAL)"
+        )
+    except sqlite3.Error:
+        conn.close()
+        raise
     return conn
 
 
@@ -54,17 +58,29 @@ def get_cached(url):
             if (not isinstance(file_id, list) or not 2 <= len(file_id) <= 10
                     or not all(isinstance(fid, str) and fid for fid in file_id)):
                 return None
+        if kind == 'media_album':
+            file_id = json.loads(file_id)
+            if (not isinstance(file_id, list) or not 1 <= len(file_id) <= 50
+                    or not all(isinstance(item, list) and len(item) == 2
+                               and item[0] in ('photo', 'video')
+                               and isinstance(item[1], str) and item[1] for item in file_id)):
+                return None
         return file_id, kind
     except Exception:
         return None
 
 
 def _cache_key(url, kind, resolution=None):
+    if kind == 'media_album':
+        return json.dumps([url, kind, 'local' if USE_LOCAL_API else 'cloud', 'v1'])
     if kind == "audio":
         # Áudios anteriores podiam ser M4A ou MP3 a 128 kbps. Não os reutilize.
         return json.dumps([url, kind, "mp3-vbr0-v1"])
     if kind == "video":
         policy = "original-v1" if USE_LOCAL_API else "cloud-v1"
+        from media.social import platform
+        if platform(url) in ('instagram', 'facebook', 'x', 'tiktok'):
+            policy += '-social-v2'  # O cache antigo podia conter só o primeiro item do post.
         return json.dumps([url, kind, str(resolution) if resolution is not None else None, policy])
     return url
 
@@ -72,7 +88,7 @@ def _cache_key(url, kind, resolution=None):
 def set_cached(url, file_id, kind="video", resolution=None):
     url = _cache_key(url, kind, resolution)
     try:
-        if kind == 'photo_album':
+        if kind in ('photo_album', 'media_album'):
             file_id = json.dumps(file_id)
         conn = _db()
         try:
@@ -224,15 +240,37 @@ def _looks_like_image(u):
 
 async def try_fast_send(msg, url):
     """Tenta enviar sem baixar. Retorna True se resolveu (cache ou URL direta)."""
-    from telegram import InputMediaPhoto
+    from telegram import InputMediaPhoto, InputMediaVideo
     from telegram.constants import ParseMode
     from media.downloader import send_with_retry
 
     async def send(factory, what):
         return await send_with_retry(factory, msg.chat_id, what)
 
-    cached = get_cached(url)
-    video_id = get_cached_kind(url, 'video')
+    def read_cache():
+        return get_cached(url), get_cached_kind(url, 'media_album'), get_cached_kind(url, 'video')
+
+    cached, album, video_id = await asyncio.to_thread(read_cache)
+    if album:
+        try:
+            for offset in range(0, len(album), 10):
+                batch = album[offset:offset + 10]
+                if len(batch) == 1:
+                    kind, fid = batch[0]
+                    if kind == 'photo':
+                        await send(lambda fid=fid: msg.reply_photo(photo=fid), 'reenvio foto')
+                    else:
+                        await send(lambda fid=fid: msg.reply_video(video=fid, supports_streaming=True), 'reenvio vídeo')
+                else:
+                    media = [(InputMediaPhoto(media=fid) if kind == 'photo' else
+                              InputMediaVideo(media=fid, supports_streaming=True)) for kind, fid in batch]
+                    await send(lambda media=media: msg.reply_media_group(media=media), 'reenvio álbum')
+            return True
+        except Exception:
+            if offset:
+                # Parte já foi enviada. Não repetir todo o post pela fila.
+                await msg.reply_text('⚠️ Não consegui reenviar o restante do álbum. Tente novamente mais tarde.')
+                return True
     if not cached or cached[1] not in ('photo', 'photo_album'):
         cached = (video_id, 'video') if video_id else None
     if cached and cached[1] in ('photo', 'photo_album', 'video'):
@@ -254,7 +292,7 @@ async def try_fast_send(msg, url):
     # Nessas redes, o caminho completo identifica fotos e carrosséis.
     # Evita repetir a extração de vídeo antes de tentar as imagens do post.
     from media.social import platform
-    if platform(url) in ("instagram", "facebook", "x"):
+    if platform(url) in ("instagram", "facebook", "x", "tiktok"):
         return False
 
     cookiefile = None
@@ -272,7 +310,7 @@ async def try_fast_send(msg, url):
             sent = await send(lambda: msg.reply_photo(photo=direct), 'envio foto')
             try:
                 if getattr(sent, 'photo', None):
-                    set_cached(url, sent.photo[-1].file_id, 'photo')
+                    await asyncio.to_thread(set_cached, url, sent.photo[-1].file_id, 'photo')
             except Exception:
                 pass
             return True
@@ -289,7 +327,7 @@ async def try_fast_send(msg, url):
         try:
             vid = sent.video.file_id if getattr(sent, "video", None) else None
             if vid:
-                set_cached(url, vid, "video")
+                await asyncio.to_thread(set_cached, url, vid, "video")
         except Exception:
             pass
         return True

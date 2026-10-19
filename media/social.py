@@ -4,13 +4,57 @@ import html
 import json
 import logging
 import re
+from contextlib import AsyncExitStack
+from dataclasses import dataclass
 from urllib.parse import parse_qs, urljoin, urlparse
 
 import httpx
 from bs4 import BeautifulSoup
+try:
+    from curl_cffi.requests import AsyncSession as BrowserSession
+except ImportError:
+    BrowserSession = None
 
 logger = logging.getLogger(__name__)
 UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36"
+
+
+@dataclass(frozen=True)
+class PostMedia:
+    kind: str
+    url: str
+
+
+def _cdn_url(value, domains):
+    if not isinstance(value, str):
+        return ""
+    value = html.unescape(value).replace("\\/", "/").replace("\\u0026", "&")
+    try:
+        p = urlparse(value)
+        host = (p.hostname or "").lower()
+        if (p.scheme == "https" and not p.username and not p.password
+                and p.port in (None, 443)
+                and any(host == d or host.endswith("." + d) for d in domains)):
+            return value
+    except ValueError:
+        pass
+    return ""
+
+
+def media_url(value, site, kind):
+    """Aceita apenas os CDNs de mídia da plataforma, inclusive após redirects."""
+    if site == "x":
+        if kind == "video":
+            return _cdn_url(value, ("video.twimg.com",))
+        result = _cdn_url(value, ("pbs.twimg.com",))
+        return result if urlparse(result).path.startswith("/media/") else ""
+    if site in ("instagram", "facebook"):
+        return _cdn_url(value, ("cdninstagram.com", "fbcdn.net"))
+    if site == "tiktok":
+        return _cdn_url(value, ("tiktokcdn.com", "tiktokcdn-us.com", "tiktokcdn-eu.com",
+                                "byteoversea.com", "ibytedtos.com", "ibyteimg.com",
+                                "muscdn.com", "tikwm.com"))
+    return ""
 _DOMAINS = {
     "instagram": ("instagram.com",),
     "x": ("x.com", "twitter.com"),
@@ -104,21 +148,7 @@ async def resolve_post_url(url):
 
 
 def _image_url(value, site):
-    if not isinstance(value, str):
-        return ""
-    value = html.unescape(value).replace("\\/", "/").replace("\\u0026", "&")
-    try:
-        p = urlparse(value)
-        host = (p.hostname or "").lower()
-        if p.scheme != "https" or p.username or p.password or p.port not in (None, 443):
-            return ""
-        if site == "x":
-            return value if host == "pbs.twimg.com" and p.path.startswith("/media/") else ""
-        if any(host == d or host.endswith("." + d) for d in ("cdninstagram.com", "fbcdn.net")):
-            return value
-    except ValueError:
-        pass
-    return ""
+    return media_url(value, site, "photo")
 
 
 def _walk(node):
@@ -134,24 +164,108 @@ def _walk(node):
 def _json_roots(soup):
     for script in soup.find_all("script"):
         text = script.string or script.get_text()
+        parsed = False
         try:
             yield json.loads(text)
-            continue
+            parsed = True
         except (ValueError, TypeError):
             pass
         # O embed antigo atribui o JSON a window.__additionalDataLoaded(...).
+        end = len(text or "") if parsed else 0
         for match in re.finditer(r'[\{]', text or ""):
+            if match.start() < end:
+                continue
             try:
-                root, _ = json.JSONDecoder().raw_decode(text[match.start():])
+                root, size = json.JSONDecoder().raw_decode(text[match.start():])
                 yield root
-                break
+                end = match.start() + size
             except ValueError:
                 continue
+        # O embed atual inclui gql_data dentro de uma STRING JSON escapada.
+        # Decodificar strings JSON preserva Unicode e barras de URLs assinadas.
+        for match in re.finditer(r'"(?:\\.|[^"\\])*"', text or ""):
+            literal = match.group()
+            if not any(key in literal for key in ("shortcode_media", "gql_data", "viewer_image")):
+                continue
+            try:
+                decoded = json.loads(literal)
+                for start in re.finditer(r'\{', decoded):
+                    try:
+                        root, _ = json.JSONDecoder().raw_decode(decoded[start.start():])
+                        yield root
+                        break
+                    except ValueError:
+                        continue
+            except (ValueError, TypeError):
+                continue
+
+
+def _instagram_media(roots, code):
+    for root in roots:
+        for node in _walk(root):
+            candidate = node.get("shortcode_media") or node.get("xdt_shortcode_media")
+            if not isinstance(candidate, dict):
+                candidate = node
+            identity = candidate.get("shortcode") or candidate.get("code")
+            if identity != code and not (identity is None and candidate is not node):
+                continue
+            children = (candidate.get("edge_sidecar_to_children") or {}).get("edges") or []
+            items = ([e.get("node", {}) for e in children] if children
+                     else candidate.get("carousel_media") or [candidate])
+            media = []
+            for item in items:
+                video = (item.get("is_video") or item.get("media_type") == 2
+                         or item.get("__typename") in ("GraphVideo", "XDTGraphVideo"))
+                kind = "video" if video else "photo"
+                direct = item.get("video_url") if video else item.get("display_url")
+                if not direct:
+                    candidates = (item.get("video_versions") or [] if video else
+                                  item.get("display_resources") or
+                                  (item.get("image_versions2") or {}).get("candidates") or [])
+                    if candidates:
+                        best = max(candidates, key=lambda c: (c.get("width") or c.get("config_width") or 0)
+                                   * (c.get("height") or c.get("config_height") or 0))
+                        direct = best.get("url") or best.get("src")
+                media.append(PostMedia(kind, media_url(direct, "instagram", kind)))
+            if any(m.url for m in media):
+                return media
+    return []
+
+
+def parse_post_media(page, url):
+    site, kind = platform(url), post_kind(url)
+    if site not in ("instagram", "facebook", "x") or kind is None:
+        return []
+    soup = BeautifulSoup(page, "html.parser")
+    if site == "instagram" and kind in ("post", "video"):
+        code = urlparse(url).path.strip("/").split("/")[-1]
+        media = _instagram_media(_json_roots(soup), code)
+        if media:
+            return media
+        # O fallback só é foto quando o próprio embed declara GraphImage.
+        if soup.select_one('[data-media-type="GraphImage"]'):
+            for image in soup.select('img.EmbeddedMediaImage, [class^="Content"] img, img[class^="Content"]'):
+                direct = _image_url(image.get("src"), site)
+                if direct:
+                    return [PostMedia("photo", direct)]
+        # Se era um reel sem dados, não usar a foto de capa como resultado.
+        if kind == "video":
+            return []
+    if site == "facebook":
+        # Chaves de mídia do player, em vez da miniatura og:image de um reel.
+        for root in _json_roots(soup):
+            for node in _walk(root):
+                direct = next((media_url(node.get(key), site, "video") for key in
+                               ("browser_native_hd_url", "browser_native_sd_url", "playable_url")
+                               if media_url(node.get(key), site, "video")), "")
+                if direct:
+                    return [PostMedia("video", direct)]
+    return [PostMedia("photo", u) for u in parse_post_images(page, url, limit=50)]
 
 
 def parse_post_images(page, url, limit=10):
     site, kind = platform(url), post_kind(url)
-    if site not in ("instagram", "facebook", "x") or kind not in ("post", "photo"):
+    if site not in ("instagram", "facebook", "x") or kind not in ("post", "photo", "short"):
         return []
     soup = BeautifulSoup(page, "html.parser")
     urls = []
@@ -163,23 +277,9 @@ def parse_post_images(page, url, limit=10):
 
     if site == "instagram":
         code = urlparse(url).path.strip("/").split("/")[-1]
-        for root in _json_roots(soup):
-            for node in _walk(root):
-                if (node.get("shortcode") or node.get("code")) != code:
-                    continue
-                children = (node.get("edge_sidecar_to_children") or {}).get("edges") or []
-                items = ([e.get("node", {}) for e in children] if children
-                         else node.get("carousel_media") or [node])
-                for item in items:
-                    if (item.get("is_video") or item.get("media_type") == 2
-                            or item.get("__typename") in ("GraphVideo", "XDTGraphVideo")):
-                        continue
-                    add(item.get("display_url"))
-                    if not item.get("display_url"):
-                        candidates = (item.get("image_versions2") or {}).get("candidates") or []
-                        if candidates:
-                            best = max(candidates, key=lambda c: (c.get("width") or 0) * (c.get("height") or 0))
-                            add(best.get("url"))
+        for item in _instagram_media(_json_roots(soup), code):
+            if item.kind == "photo":
+                add(item.url)
         if not urls:
             for img in soup.select("img.EmbeddedMediaImage"):
                 add(img.get("src"))
@@ -196,6 +296,7 @@ def parse_post_images(page, url, limit=10):
                             add((item.get("image") or {}).get("uri"))
                 if node.get("__typename") == "Photo" and str(node.get("id")) == requested:
                     add((node.get("image") or {}).get("uri"))
+                add((node.get("viewer_image") or {}).get("uri"))
     # OG sozinho só é suficiente para URL explícita de foto do Facebook ou
     # mídia hospedada em /media/ do X; nunca para perfil, card ou reel.
     if site == "x" or site == "facebook" and kind == "photo" and not urls:
@@ -249,3 +350,125 @@ async def fetch_post_images(url, limit=10):
     except (httpx.HTTPError, ValueError, TypeError):
         logger.warning("Falha ao consultar fotos públicas de %s", site, exc_info=True)
     return []
+
+
+async def _bounded_response(client, method, url, browser=None, **kwargs):
+    """Respostas de extração limitadas a 4 MiB, também no transporte de navegador."""
+    data = bytearray()
+    limit = 4 * 1024 * 1024
+    if browser is not None:
+        def collect(chunk):
+            if len(data) + len(chunk) > limit:
+                return 0  # libcurl aborta a transferência em vez de acumular mais dados.
+            data.extend(chunk)
+            return len(chunk)
+        try:
+            response = await browser.request(method, url, allow_redirects=False,
+                                             content_callback=collect, **kwargs)
+        except Exception as error:
+            raise httpx.RequestError('Falha na consulta com transporte de navegador') from error
+        headers = {k: v for k, v in response.headers.items() if k.lower() not in ('content-encoding', 'content-length')}
+        return httpx.Response(response.status_code, headers=headers,
+                              content=bytes(data), request=httpx.Request(method, url))
+    async with client.stream(method, url, follow_redirects=False, **kwargs) as response:
+        async for chunk in response.aiter_bytes():
+            if len(data) + len(chunk) > limit:
+                raise ValueError('Resposta de extração grande demais')
+            data.extend(chunk)
+        headers = {k: v for k, v in response.headers.items() if k.lower() not in ('content-encoding', 'content-length')}
+        return httpx.Response(response.status_code, headers=headers,
+                              content=bytes(data), request=response.request)
+
+
+async def _public_page(client, url, site, browser=None):
+    """Limita HTML e redirecionamentos; páginas de login não viram publicações."""
+    for _ in range(5):
+        response = await _bounded_response(client, "GET", url, browser)
+        if response.is_redirect:
+            url = urljoin(url, response.headers.get("location", ""))
+            if platform(url) != site:
+                return ""
+            continue
+        response.raise_for_status()
+        return response.text
+    return ""
+
+
+def _x_post_media(data, tid):
+    tweet = data.get("tweet") or data
+    if str(tweet.get("id") or tweet.get("tweetID")) != tid:
+        return []
+    payload = tweet.get("media") or {}
+    items = payload.get("all") or tweet.get("media_extended")
+    if not items:
+        items = [dict(m, type="photo") for m in payload.get("photos", [])]
+        items += [dict(m, type="video") for m in payload.get("videos", [])]
+    result = []
+    for item in items:
+        kind = "photo" if item.get("type") in ("photo", "image") else "video"
+        direct = item.get("url")
+        variants = [v for v in item.get("variants", [])
+                    if v.get("content_type") in (None, "video/mp4")
+                    and media_url(v.get("url"), "x", "video")]
+        if kind == "video" and variants:
+            direct = max(variants, key=lambda v: v.get("bitrate") or 0).get("url")
+        result.append(PostMedia(kind, media_url(direct, "x", kind)))
+    return result if any(m.url for m in result) else []
+
+
+async def _fetch_post_media(url):
+    site, kind = platform(url), post_kind(url)
+    if site not in ("instagram", "facebook", "x", "tiktok") or kind is None:
+        return []
+    async with AsyncExitStack() as stack:
+        client = await stack.enter_async_context(httpx.AsyncClient(timeout=10, headers={"User-Agent": UA}))
+        browser = None
+        if site in ('instagram', 'facebook') and BrowserSession is not None:
+            # Usa apenas sessão anônima nova. Não lê cookies de navegador/YouTube.
+            browser = await stack.enter_async_context(BrowserSession(impersonate='chrome', timeout=10))
+        if site == "x":
+            tid = re.search(r"/status/(\d+)", url).group(1)
+            response = await _bounded_response(client, "GET", f"https://api.fxtwitter.com/status/{tid}")
+            response.raise_for_status()
+            return _x_post_media(response.json(), tid)
+        if site == "tiktok":
+            response = await _bounded_response(client, "POST", "https://tikwm.com/api/", data={"url": url, "hd": "1"})
+            response.raise_for_status()
+            data = response.json().get("data") or {}
+            if data.get("images"):
+                return [PostMedia("photo", media_url(u, site, "photo")) for u in data["images"]]
+            direct = media_url(data.get("hdplay") or data.get("play"), site, "video")
+            return [PostMedia("video", direct)] if direct else []
+
+        targets = [url]
+        if site == "instagram" and kind in ("post", "video"):
+            code = urlparse(url).path.strip("/").split("/")[-1]
+            targets.insert(0, f"https://www.instagram.com/p/{code}/embed/captioned/")
+        for target in targets:
+            try:
+                page = await _public_page(client, target, site, browser)
+                media = await asyncio.to_thread(parse_post_media, page, url)
+                if media:
+                    return media
+            except httpx.HTTPError:
+                continue
+        if site == "instagram" and kind in ("post", "video"):
+            # Consulta anônima; não utiliza cookies pessoais nem exige API key.
+            response = await _bounded_response(client, "POST", "https://www.instagram.com/graphql/query", browser, data={
+                "doc_id": "8845758582119845",
+                "variables": json.dumps({"shortcode": code, "fetch_comment_count": 0,
+                                         "fetch_related_profile_media_count": 0,
+                                         "parent_comment_count": None}),
+            }, headers={"X-IG-App-ID": "936619743392459", "Referer": url})
+            response.raise_for_status()
+            return _instagram_media([response.json()], code)
+    return []
+
+
+async def fetch_post_media(url):
+    """Extrai fotos e vídeos na ordem do post; yt-dlp continua como alternativa."""
+    try:
+        return await asyncio.wait_for(_fetch_post_media(url), timeout=30)
+    except (httpx.HTTPError, ValueError, TypeError, AttributeError, asyncio.TimeoutError):
+        logger.warning("Extração direta indisponível para %s; tentando downloader", platform(url))
+        return []

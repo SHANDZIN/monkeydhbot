@@ -18,7 +18,8 @@ import subprocess
 import threading as _th
 import concurrent.futures
 from asyncio import Queue
-from media.social import fetch_post_images, platform, post_kind, UA as _UA_EMBED
+from media.social import (PostMedia, fetch_post_images, fetch_post_media, media_url,
+                          platform, post_kind, UA as _UA_EMBED)
 from settings import telegram_api_config
 
 logger = logging.getLogger(__name__)
@@ -893,11 +894,30 @@ def _collect_photo_urls(info, limit=10):
     return urls
 
 
-async def _send_post_photos(context, chat_id, status_msg, title, url, urls, stop_action, failure_reason=None):
-    """Baixa e valida fotos, convertendo formatos para JPEG antes do Telegram."""
-    from telegram import InputFile, InputMediaPhoto
-    from contextlib import ExitStack
+def _metadata_post_media(info, url):
+    """Carrossel do yt-dlp também preserva tipos e ordem, sem usar capas de vídeo."""
+    entries = (info or {}).get('entries')
+    if not entries or len(entries) < 2 or not platform(url):
+        return []
+    items = []
+    site = platform(url)
+    for entry in entries:
+        entry = entry or {}
+        if _entry_has_video(entry):
+            candidates = [f for f in entry.get('formats', [])
+                          if f.get('vcodec') not in (None, 'none')
+                          and f.get('acodec') not in (None, 'none')
+                          and f.get('ext') == 'mp4' and media_url(f.get('url'), site, 'video')]
+            best = max(candidates, key=lambda f: (f.get('height') or 0, f.get('tbr') or 0)) if candidates else {}
+            direct = best.get('url') or (entry.get('url') if entry.get('acodec') != 'none' else '')
+            items.append(PostMedia('video', media_url(direct, site, 'video')))
+        else:
+            photos = _collect_photo_urls(entry)
+            items.append(PostMedia('photo', media_url(photos[0], site, 'photo') if photos else ''))
+    return items
 
+
+async def _send_post_photos(context, chat_id, status_msg, title, url, urls, stop_action, failure_reason=None):
     if not urls:
         urls = await fetch_post_images(url)
     if not urls:
@@ -909,90 +929,134 @@ async def _send_post_photos(context, chat_id, status_msg, title, url, urls, stop
             "O post pode não ter mídia ou estar restrito/indisponível.")
         stop_action()
         return
+    if not await _send_post_media(context, chat_id, status_msg, title, url,
+                                  [PostMedia('photo', u) for u in urls], stop_action):
+        await edit_status(status_msg, "❌ Achei os links, mas nenhuma mídia válida baixou. Tente de novo.")
+        stop_action()
 
+
+async def _download_post_item(client, item, url, path):
+    """Streaming limitado, sem carregar vídeos inteiros na memória ou recomprimir."""
+    site = platform(url)
+    direct = media_url(item.url, site, item.kind)
+    limit = (10 if item.kind == 'photo' else MAX_UPLOAD_MB) * 1024 * 1024
+    for _ in range(5):
+        if not direct:
+            raise ValueError('URL de mídia ausente ou fora do CDN esperado')
+        async with client.stream('GET', direct, follow_redirects=False) as response:
+            if response.is_redirect:
+                from urllib.parse import urljoin
+                direct = media_url(urljoin(direct, response.headers.get('location', '')), site, item.kind)
+                continue
+            response.raise_for_status()
+            if int(response.headers.get('content-length') or 0) > limit:
+                raise ValueError(f'Mídia excede o limite de {limit // (1024 * 1024)} MB')
+            size = 0
+            with open(path, 'wb') as target:
+                async for chunk in response.aiter_bytes(chunk_size=256 * 1024):
+                    size += len(chunk)
+                    if size > limit:
+                        raise ValueError('Mídia excede o limite de envio')
+                    if shutil.disk_usage(os.path.dirname(path)).free < 64 * 1024 * 1024:
+                        raise OSError(28, 'Espaço temporário insuficiente')
+                    target.write(chunk)
+            if not size:
+                raise ValueError('Download vazio')
+            if item.kind == 'photo':
+                with open(path, 'rb') as source:
+                    blob = source.read()
+                await asyncio.to_thread(_save_telegram_photo, blob, path)
+            else:
+                await asyncio.to_thread(_validate_post_video, path)
+            return
+    raise ValueError('Redirecionamentos demais no CDN')
+
+
+def _validate_post_video(path):
+    import json
+    probe = subprocess.run(['ffprobe', '-v', 'error', '-show_entries',
+                            'stream=codec_type', '-of', 'json', path],
+                           capture_output=True, text=True, timeout=30)
+    if probe.returncode or not any(s.get('codec_type') == 'video' for s in
+                                   json.loads(probe.stdout).get('streams', [])):
+        raise ValueError('O CDN não retornou um vídeo válido')
+
+
+async def _send_post_media(context, chat_id, status_msg, title, url, items, stop_action):
+    """Preserva a ordem de carrosséis, dividindo em grupos de até dez mídias."""
+    from telegram import InputFile, InputMediaPhoto, InputMediaVideo
+    from contextlib import ExitStack
+    if not items:
+        return False
     with tempfile.TemporaryDirectory(prefix='bot-download-', dir=_TMP_BASE) as tmpdir:
         paths = []
-        try:
-            async with httpx.AsyncClient(timeout=25, follow_redirects=True,
-                                         headers={'User-Agent': _UA_EMBED,
-                                                  'Referer': f'https://{urlparse(url).hostname}/'}) as client:
-                for i, u in enumerate(urls[:10]):
-                    try:
-                        blob = bytearray()
-                        async with client.stream("GET", u, timeout=25) as r:
-                            r.raise_for_status()
-                            async for chunk in r.aiter_bytes():
-                                blob.extend(chunk)
-                                if len(blob) > 10 * 1024 * 1024:
-                                    break
-                        if not blob or len(blob) > 10 * 1024 * 1024:
-                            continue
-                        p = os.path.join(tmpdir, f'foto{i}.jpg')
-                        await asyncio.to_thread(_save_telegram_photo, blob, p)
-                        paths.append(p)
-                    except Exception as e:
-                        print(f"⚠️ foto {i} falhou: {str(e)[:100]}")
-                        continue
-        except Exception as e:
-            print(f"⚠️ download fotos falhou: {str(e)[:120]}")
-
-        if not paths:
-            await edit_status(status_msg,
-                "❌ Achei os links das fotos mas nenhuma imagem válida baixou. Tente de novo.")
-            stop_action()
-            return
-
-        base = truncate_caption(f"✅ **{md_esc((title or 'foto')[:200])}**")
-        try:
-            if len(paths) == 1:
-                async def _send_photo():
-                    with ExitStack() as st:
-                        f = st.enter_context(open(paths[0], "rb"))
-                        return await context.bot.send_photo(
-                            chat_id=chat_id,
-                            photo=InputFile(f, filename=os.path.basename(paths[0])),
-                            caption=base, parse_mode='Markdown')
-                m = await send_with_retry(_send_photo, chat_id, "envio foto")
-                print(f"📤 foto enviada: {os.path.getsize(paths[0])/(1024*1024):.2f}MB")
+        async with httpx.AsyncClient(timeout=60, headers={
+                'User-Agent': _UA_EMBED, 'Referer': f'https://{urlparse(url).hostname}/'}) as client:
+            for i, item in enumerate(items):
+                path = os.path.join(tmpdir, f'media{i}.jpg' if item.kind == 'photo' else f'media{i}.mp4')
                 try:
-                    from media.fastpath import set_cached
-                    if getattr(m, 'photo', None) and len(paths) == len(urls):
-                        set_cached(url, m.photo[-1].file_id, 'photo')
-                except Exception:
-                    pass
-            else:
-                async def _send_album():
+                    await _download_post_item(client, item, url, path)
+                    paths.append((item.kind, path))
+                except Exception as e:
+                    logger.warning('Item %s/%s de %s falhou: %s', i + 1, len(items), platform(url), e)
+                    if os.path.isfile(path):
+                        os.remove(path)
+        if not paths:
+            return False  # Permite tentar yt-dlp quando um CDN expira ou bloqueia.
+        base = truncate_caption(f"✅ **{md_esc((title or 'Mídia')[:200])}**")
+        sent = []
+        try:
+            for offset in range(0, len(paths), 10):
+                batch = paths[offset:offset + 10]
+
+                async def send_batch(batch=batch):
                     with ExitStack() as st:
                         media = []
-                        for i, p in enumerate(paths):
+                        for i, (kind, p) in enumerate(batch):
                             f = st.enter_context(open(p, "rb"))
-                            kw = dict(media=InputFile(f, filename=os.path.basename(p)))
+                            kw = dict(media=InputFile(f, filename=os.path.basename(p), read_file_handle=False))
                             if i == 0:
                                 kw.update(caption=base, parse_mode='Markdown')
-                            media.append(InputMediaPhoto(**kw))
+                            if kind == 'video':
+                                kw['supports_streaming'] = True
+                            media.append((InputMediaPhoto if kind == 'photo' else InputMediaVideo)(**kw))
+                        if len(media) == 1:
+                            item = media[0]
+                            kw = dict(chat_id=chat_id, caption=base, parse_mode='Markdown')
+                            if item.type == 'photo':
+                                message = await context.bot.send_photo(photo=item.media, **kw)
+                            else:
+                                message = await context.bot.send_video(video=item.media, supports_streaming=True, **kw)
+                            return [message]
                         return await context.bot.send_media_group(chat_id=chat_id, media=media)
-                ms = await send_with_retry(_send_album, chat_id, "envio álbum")
-                print(f"📤 álbum enviado: {len(paths)} fotos")
-                try:
-                    from media.fastpath import set_cached
-                    ids = [m.photo[-1].file_id for m in ms if getattr(m, 'photo', None)]
-                    if len(ids) == len(paths) == len(urls):
-                        set_cached(url, ids, 'photo_album')
-                except Exception:
-                    pass
-            if len(paths) < len(urls):
-                await edit_status(status_msg, f"📸 Enviei {len(paths)} de {len(urls)} fotos. "
-                                  "Algumas imagens não puderam ser baixadas.")
+                sent.extend(await send_with_retry(send_batch, chat_id, 'envio mídia social'))
+            if len(paths) < len(items):
+                await edit_status(status_msg, f"⚠️ Enviei {len(paths)} de {len(items)} mídias. "
+                                  "Alguns itens estão indisponíveis ou excedem o limite de envio.")
             else:
+                from media.fastpath import set_cached
+                ids = []
+                for (kind, _), message in zip(paths, sent, strict=True):
+                    fid = (message.photo[-1].file_id if kind == 'photo' and getattr(message, 'photo', None)
+                           else message.video.file_id if kind == 'video' and getattr(message, 'video', None) else None)
+                    if fid:
+                        ids.append([kind, fid])
+                if len(ids) == len(items):
+                    if all(kind == 'photo' for kind, _ in ids) and len(ids) <= 10:
+                        await asyncio.to_thread(set_cached, url, ids[0][1] if len(ids) == 1 else [fid for _, fid in ids],
+                                                'photo' if len(ids) == 1 else 'photo_album')
+                    else:
+                        await asyncio.to_thread(set_cached, url, ids, 'media_album')
                 try:
                     await status_msg.delete()
                 except Exception:
                     pass
         except Exception as e:
-            logger.exception("Falha no envio das fotos | chat=%s", chat_id)
-            await edit_status(status_msg, f"❌ Erro no envio das fotos: {md_esc(str(e)[:300])}")
+            logger.exception("Falha no envio de mídia social | chat=%s", chat_id)
+            await edit_status(status_msg, f"❌ Falha no envio após {len(sent)} mídias: {md_esc(str(e)[:250])}")
         finally:
             stop_action()
+        return True
 
 
 def _save_telegram_photo(blob, path):
@@ -1166,6 +1230,11 @@ async def _process_download(update, context, url, status_msg, mode, resolution,
         await edit_status(status_msg, "❌ Link do YouTube incompleto (ID cortado). Copie o link inteiro.")
         return
 
+    if mode == 'video' and platform(url) in ('instagram', 'facebook', 'x', 'tiktok'):
+        items = await fetch_post_media(url)
+        if items and await _send_post_media(context, chat_id, status_msg, title_hint, url, items, stop_action):
+            return
+
     with tempfile.TemporaryDirectory(prefix='bot-download-', dir=_TMP_BASE) as tmpdir:
         loop = asyncio.get_running_loop()
         progress = DownloadProgressBar(loop, status_msg)
@@ -1282,6 +1351,12 @@ async def _process_download(update, context, url, status_msg, mode, resolution,
 
             t_extract = time.time() - t0
 
+            if platform(url) in ('instagram', 'facebook', 'x', 'tiktok'):
+                items = _metadata_post_media(info, url)
+                if items:
+                    if not await _send_post_media(context, chat_id, status_msg, title_hint, url, items, stop_action):
+                        await _fail('Não consegui baixar os itens do carrossel. Tente novamente mais tarde.')
+                    return
 
             photo_urls = _collect_photo_urls(info)
             if (not photo_urls and not _info_has_video(info)
@@ -1528,9 +1603,9 @@ async def _process_download(update, context, url, status_msg, mode, resolution,
             try:
                 from media.fastpath import set_cached
                 if mode == 'audio' and getattr(m, 'audio', None):
-                    set_cached(url, m.audio.file_id, 'audio')
+                    await asyncio.to_thread(set_cached, url, m.audio.file_id, 'audio')
                 elif getattr(m, 'video', None):
-                    set_cached(url, m.video.file_id, 'video',
+                    await asyncio.to_thread(set_cached, url, m.video.file_id, 'video',
                                resolution=resolution if cap_h else None)
             except Exception:
                 pass

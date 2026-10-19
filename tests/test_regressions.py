@@ -109,6 +109,11 @@ class FastPathTests(unittest.IsolatedAsyncioTestCase):
 
 
 class DownloadRetryTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        native = patch.object(dl, 'fetch_post_media', AsyncMock(return_value=[]))
+        native.start()
+        self.addCleanup(native.stop)
+
     async def test_ip_block_stops_repeating_extraction_and_identifies_the_site(self):
         for mode in ("audio", "video"):
             extract = AsyncMock(side_effect=RuntimeError("[TikTok] Your IP address is blocked from accessing this post"))

@@ -132,6 +132,11 @@ class PhotoParserTests(unittest.TestCase):
 
 
 class PhotoDownloadTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        native = patch.object(dl, 'fetch_post_media', AsyncMock(return_value=[]))
+        native.start()
+        self.addCleanup(native.stop)
+
     async def test_x_text_post_does_not_fall_back_to_preview(self):
         calls = []
         def respond(request):

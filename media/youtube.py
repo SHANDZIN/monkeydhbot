@@ -300,7 +300,7 @@ async def _download_selection(update, context, query, url, mode, res, title, ses
     try:
         chat_id = update.effective_chat.id
         cache_resolution = res if mode == 'video' and is_youtube_url(url) else None
-        fid = get_cached_kind(url, mode, cache_resolution)
+        fid = await asyncio.to_thread(get_cached_kind, url, mode, cache_resolution)
         if fid:
             try:
                 if mode == 'audio':
@@ -439,7 +439,7 @@ async def youtube_button_handler(update: Update, context: ContextTypes.DEFAULT_T
         queued = 0
         cached_sent = 0
         for pos, (url, title) in enumerate(tracks, 1):
-            fid = get_cached_kind(url, 'audio', None)
+            fid = await asyncio.to_thread(get_cached_kind, url, 'audio', None)
             if fid:
                 try:
                     await send_with_retry(
