@@ -1,17 +1,4 @@
-"""Comando /pergunta: pesquisa na internet e responde em PT-BR.
-
-Fontes gratuitas, sem chave obrigatória:
-  1. Wikipedia PT (seleção de páginas relacionadas à pergunta)
-  2. DuckDuckGo Instant Answer (resposta direta, sem chave)
-  3. DuckDuckGo HTML (3 links como fontes alternativas)
-
-Se o dono configurar uma chave de IA no .env, o bot usa a IA para
-reescrever/sintetizar a resposta com base no contexto pesquisado
-(não inventa do zero). Ordem de preferência:
-  OPENCODE_API_KEY > GROQ_API_KEY > OPENAI_API_KEY > GEMINI_API_KEY (ou GOOGLE_API_KEY)
-
-Uso: /pergunta o que é cromossomos?
-"""
+"""Pesquisa na internet e responde em português, com síntese por IA opcional."""
 
 import asyncio
 import html
@@ -33,7 +20,6 @@ logger = logging.getLogger(__name__)
 
 UA = "MonkeyDhBot/1.0 (https://github.com/SHANDZIN/monkeydhbot)"
 
-# Anti-spam simples: 1 pergunta a cada 10s por usuário.
 _COOLDOWN = 10.0
 _last_by_user: dict = {}
 _inflight: set = set()
@@ -108,10 +94,6 @@ def _decode_ddg_url(href: str) -> str:
         pass
     return _web_url(href)
 
-
-# ---------------------------------------------------------------------------
-# Pesquisa
-# ---------------------------------------------------------------------------
 
 _SEARCH_STOPWORDS = set(
     "a as o os um uma uns umas de da das do dos em no na nos nas por para com sem "
@@ -279,18 +261,13 @@ async def _ddg_links(query: str, client: httpx.AsyncClient, n: int = 3):
         return []
 
 
-# ---------------------------------------------------------------------------
-# IA opcional (só se houver chave no .env; pesquisa continua grátis sem ela)
-# ---------------------------------------------------------------------------
-
 def _env_value(name):
     return (os.getenv(name) or "").strip()
 
 
 def _ia_config():
     if chave := _env_value("OPENCODE_API_KEY"):
-        # Não herda AI_MODEL: uma configuração antiga de outro provedor
-        # não deve substituir o modelo gratuito escolhido para o OpenCode.
+        # O modelo do OpenCode é independente do AI_MODEL dos demais provedores.
         return ("opencode", chave,
                 _env_value("OPENCODE_MODEL") or "muse-spark-1.3-contributor-free")
     if (os.getenv("GROQ_API_KEY") or "").strip():
@@ -400,8 +377,7 @@ def _ia_http_error(response):
 
 def _gemini_generation_config(modelo):
     config = {"maxOutputTokens": 2048}
-    # A tarefa só resume trechos curtos. Controla o raciocínio para que ele
-    # não consuma todo o orçamento antes de produzir a resposta visível.
+    # Reserva tokens para a resposta visível, limitando o raciocínio no resumo.
     if modelo.startswith("gemini-3") and "flash" in modelo:
         config["thinkingConfig"] = {"thinkingLevel": "MINIMAL"}
     elif modelo.startswith("gemini-2.5-flash"):
@@ -493,7 +469,6 @@ async def _ia_resumir(pergunta: str, contexto: str, client: httpx.AsyncClient):
             if not txt:
                 raise IAIndisponivel("empty")
             return txt
-        # gemini
         r = await client.post(
             f"https://generativelanguage.googleapis.com/v1beta/models/{quote(modelo, safe='')}"
             ":generateContent", timeout=httpx.Timeout(_AI_TIMEOUT, connect=5),
@@ -528,10 +503,6 @@ async def _ia_resumir(pergunta: str, contexto: str, client: httpx.AsyncClient):
     except Exception:
         raise IAIndisponivel("response") from None
 
-
-# ---------------------------------------------------------------------------
-# Montagem da resposta
-# ---------------------------------------------------------------------------
 
 def _formatar_ia(texto: str, budget: int = 2100) -> str:
     """Converte negrito simples em HTML seguro, com corte antes da renderização."""

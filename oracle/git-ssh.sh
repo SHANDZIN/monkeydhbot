@@ -1,11 +1,5 @@
 #!/usr/bin/env bash
-# Configura auth SSH (deploy key read-only) p/ repo PRIVADO SHANDZIN/monkeydhbot na VM Oracle.
-# Rode COMO O MESMO USUÁRIO do serviço (`User=` no oracle/bot.service) —
-# senão o /atualizar continua sem acesso.
-# Uso:
-#   chmod +x oracle/git-ssh.sh && ./oracle/git-ssh.sh
-#   # cadastre a chave exibida em GitHub > SHANDZIN/monkeydhbot > Settings > Deploy keys (read-only)
-#   ./oracle/git-ssh.sh --test
+# Configura a chave SSH; execute como o mesmo usuário do serviço do bot.
 set -euo pipefail
 
 KEY="$HOME/.ssh/bot_github"
@@ -49,7 +43,6 @@ read -r -p "2) Já cadastrou? [Enter p/ trocar o remote p/ SSH, Ctrl+C p/ sair] 
 BOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 URL_ATUAL="$(git -C "$BOT_DIR" remote get-url origin)"
 echo "Remote atual: $URL_ATUAL"
-# converte https://github.com/USER/REPO(.git) -> git@github.com:USER/REPO.git
 if [[ "$URL_ATUAL" == https://github.com/* ]]; then
   PATH_PART="${URL_ATUAL#https://github.com/}"
   PATH_PART="${PATH_PART%.git}"

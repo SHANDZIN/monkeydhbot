@@ -330,6 +330,30 @@ class MemoryRegressionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.game["abertas"], [0])
         self.assertIn("Atualizando", query.answer.call_args.args[0])
 
+    async def test_final_board_waits_for_score_without_an_intermediate_edit(self):
+        self.game['ok'] = set(range(mem.TAM)) - {0, 8}
+        started, release = asyncio.Event(), asyncio.Event()
+        async def save(*args):
+            started.set()
+            await release.wait()
+            return True
+        with patch.object(mem.asyncio, 'to_thread', side_effect=save), \
+                patch.object(mem, 'AGRUPAR_CLIQUES', 0), \
+                patch.object(mem, 'INTERVALO_EDICAO', 0):
+            await self.click(0)
+            update, query = make_query(8)
+            task = asyncio.create_task(mem.callback_memoria(update, NS()))
+            try:
+                await asyncio.wait_for(started.wait(), 1)
+                self.assertEqual(self.game['status'], 'over')
+                query.edit_message_text.assert_not_awaited()
+            finally:
+                release.set()
+                await task
+            await self.game['_render_task']
+        query.edit_message_text.assert_awaited_once()
+        self.assertIn('Novo recorde', query.edit_message_text.call_args.args[0])
+
     async def test_complete_game_using_actual_buttons_in_private_and_group(self):
         for chat_id in (10, -10):
             with self.subTest(chat_id=chat_id), \

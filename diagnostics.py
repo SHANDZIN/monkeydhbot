@@ -177,7 +177,6 @@ class Diagnostics:
             handler.setFormatter(formatter)
             root.addHandler(handler)
             self.handlers.append(handler)
-        # Evita registrar uma linha por requisição normal do polling.
         for name in ("httpx", "httpcore"):
             target = logging.getLogger(name)
             self.original_levels[name] = target.level
@@ -287,7 +286,6 @@ class Diagnostics:
     async def _report_loop(self):
         while True:
             await self.event.wait()
-            # Pequena janela para reunir falhas que acontecem juntas.
             await asyncio.sleep(max(2.0, self.next_alert - time.monotonic()))
             self.event.clear()
             with self.lock:

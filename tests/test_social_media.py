@@ -14,6 +14,8 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 from PIL import Image
+from telegram import InputFile
+from telegram.error import BadRequest, NetworkError
 
 from media import downloader as dl, fastpath, social
 
@@ -208,6 +210,64 @@ class NativeSendTests(unittest.IsolatedAsyncioTestCase):
     def transport(self, respond):
         return patch.object(dl.httpx, 'AsyncClient',
                             side_effect=lambda **kw: Client(transport=httpx.MockTransport(respond), **kw))
+
+    async def test_local_server_reads_reel_file_without_multipart_upload(self):
+        from urllib.parse import unquote, urlparse
+        paths = []
+        async def send_video(**kw):
+            uri = kw['video']
+            self.assertTrue(uri.startswith('file://'))
+            path = Path(unquote(urlparse(uri).path))
+            self.assertTrue(path.is_file())
+            paths.append(path)
+            self.assertNotIn('reply_markup', kw)
+            self.assertEqual(kw['caption'], '✅ **Vídeo**')
+            return NS(video=NS(file_id='video'))
+        bot = NS(local_mode=True, base_url='http://127.0.0.1:8081/botTEST', send_video=AsyncMock(side_effect=send_video))
+        with self.transport(lambda request: httpx.Response(200, content=b'mp4')), \
+                patch.object(dl, 'USE_LOCAL_API', True), patch.object(dl, '_validate_post_video'), \
+                patch.object(dl, 'send_with_retry', side_effect=self.send), patch.object(fastpath, 'set_cached'):
+            await dl._send_post_media(NS(bot=bot), 1, NS(delete=AsyncMock()), 'video', URL,
+                                      [social.PostMedia('video', IG + '1.mp4')], Mock())
+        bot.send_video.assert_awaited_once()
+        self.assertEqual(len(paths), 1)
+        self.assertFalse(paths[0].exists())
+
+    async def test_remote_server_uses_multipart_and_local_rejection_falls_back(self):
+        for host, errors, expected in (('api.example.org', [], 1),
+                                        ('localhost', [BadRequest('file unavailable')], 2),
+                                        ('localhost', [NetworkError('offline')], 1)):
+            uploads = []
+            async def send_photo(**kw):
+                uploads.append(kw['photo'])
+                if errors:
+                    raise errors.pop(0)
+                return NS(photo=[NS(file_id='photo')])
+            bot = NS(local_mode=True, base_url=f'http://{host}:8081/botTEST',
+                     send_photo=AsyncMock(side_effect=send_photo))
+            with self.subTest(host=host, expected=expected), \
+                    self.transport(lambda request: httpx.Response(200, content=image_blob())), \
+                    patch.object(dl, 'USE_LOCAL_API', True), \
+                    patch.object(dl, 'send_with_retry', side_effect=self.send), \
+                    patch.object(dl, 'edit_status', AsyncMock()), patch.object(fastpath, 'set_cached'):
+                await dl._send_post_media(NS(bot=bot), 1, NS(delete=AsyncMock()), 'Post', URL,
+                                          [social.PostMedia('photo', IG + '1.jpg')], Mock())
+            self.assertEqual(len(uploads), expected)
+            if host == 'api.example.org' or expected == 2:
+                self.assertIsInstance(uploads[-1], InputFile)
+                self.assertTrue(uploads[-1].input_file_content.closed)
+
+    async def test_local_mixed_album_uses_file_uris_in_order(self):
+        bot = NS(local_mode=True, base_url='http://[::1]:8081/botTEST',
+                 send_media_group=AsyncMock(return_value=[NS(photo=[NS(file_id='photo')]), NS(video=NS(file_id='video'))]))
+        with self.transport(lambda request: httpx.Response(200, content=image_blob())), \
+                patch.object(dl, 'USE_LOCAL_API', True), patch.object(dl, '_validate_post_video'), \
+                patch.object(dl, 'send_with_retry', side_effect=self.send), patch.object(fastpath, 'set_cached'):
+            await dl._send_post_media(NS(bot=bot), 1, NS(delete=AsyncMock()), 'Post', URL,
+                                      [social.PostMedia('photo', IG + '1.jpg'), social.PostMedia('video', IG + '2.mp4')], Mock())
+        media = bot.send_media_group.call_args.kwargs['media']
+        self.assertEqual([item.type for item in media], ['photo', 'video'])
+        self.assertTrue(all(item.media.startswith('file://') for item in media))
 
     async def test_eleven_mixed_items_split_at_ten_and_preserve_order(self):
         items = [social.PostMedia('photo' if i % 2 == 0 else 'video', IG + str(i)) for i in range(11)]

@@ -1,8 +1,4 @@
-"""Consulta de celulares no GSMArena.
-
-Uso: !d <nome> — ex. !d s23 ultra (atalho de texto, sem comando /).
-Scrape de https://m.gsmarena.com.
-"""
+"""Busca e consulta de especificações de celulares no GSMArena."""
 import html
 import logging
 import re

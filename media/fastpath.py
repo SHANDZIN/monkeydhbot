@@ -1,14 +1,4 @@
-"""Fast path: evita baixar com yt-dlp.
-
-Estratégia, nesta ordem:
-1. cache persistente url -> file_id (48h). Segundo envio do mesmo link
-   vira instantâneo, sem download.
-2. URL direta de CDN passada ao Telegram (send_video(video=url)).
-   O servidor do Telegram baixa do CDN — o bot não gasta banda/CPU.
-   - TikTok: API pública TikWM.
-   - Demais: yt-dlp com download=False só para extrair a URL direta.
-3. Fallback: retorna False e o caller usa a fila lenta (yt-dlp download).
-"""
+"""Cache de mídia e envio direto, com fallback para a fila de downloads."""
 import asyncio
 import json
 import os
@@ -74,13 +64,13 @@ def _cache_key(url, kind, resolution=None):
     if kind == 'media_album':
         return json.dumps([url, kind, 'local' if USE_LOCAL_API else 'cloud', 'v1'])
     if kind == "audio":
-        # Áudios anteriores podiam ser M4A ou MP3 a 128 kbps. Não os reutilize.
+        # Invalida o cache quando o formato ou a qualidade do áudio muda.
         return json.dumps([url, kind, "mp3-vbr0-v1"])
     if kind == "video":
         policy = "original-v1" if USE_LOCAL_API else "cloud-v1"
         from media.social import platform
         if platform(url) in ('instagram', 'facebook', 'x', 'tiktok'):
-            policy += '-social-v2'  # O cache antigo podia conter só o primeiro item do post.
+            policy += '-social-v2'  # Exige carrosséis completos.
         return json.dumps([url, kind, str(resolution) if resolution is not None else None, policy])
     return url
 
@@ -289,8 +279,7 @@ async def try_fast_send(msg, url):
             pass
 
 
-    # Nessas redes, o caminho completo identifica fotos e carrosséis.
-    # Evita repetir a extração de vídeo antes de tentar as imagens do post.
+    # A extração nativa identifica fotos e carrosséis sem repetir o yt-dlp.
     from media.social import platform
     if platform(url) in ("instagram", "facebook", "x", "tiktok"):
         return False

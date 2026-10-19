@@ -488,13 +488,15 @@ async def callback_memoria(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 g['_turn'] = g.get('_turn', 0) + 1
                 if len(g['ok']) == TAM:
                     segs = _tempo(g)
+                    g['status'] = 'over'
+                    # Finaliza o painel depois do placar, sem renderizar um estado intermediário.
+                    await _parar_view(g)
                     try:
                         rec = await asyncio.to_thread(_salva_recorde, uid, g['nome'], g['jogadas'], segs)
                         recorde = '🏆 **Novo recorde!**' if rec else ''
                     except sqlite3.Error:
                         logger.exception("Falha ao salvar o recorde da memória")
                         recorde = '⚠️ Partida concluída, mas não consegui salvar o recorde.'
-                    g['status'] = 'over'
                     g['resultado'] = (
                         f"🃏 **Memória completa!**\n"
                         f"👤 {g['nome']} • 👆 {g['jogadas']} jogadas • ⏱️ {segs}s\n"

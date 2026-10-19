@@ -1,11 +1,5 @@
 #!/usr/bin/env bash
-# MonkeyDhBot — instalador Oracle Cloud Ampere A1 (ARM, 4 OCPU / 24GB). Requer sudo.
-# Ubuntu 22.04/24.04 aarch64. Serviço systemd de SISTEMA (roda mesmo sem login).
-# Uso:
-#   git clone git@github.com:SHANDZIN/monkeydhbot.git ~/bot && cd ~/bot
-#   chmod +x oracle/install.sh && ./oracle/install.sh
-#   nano .env   # BOT_TOKEN, OWNER_ID, YOUTUBE_API_KEY...
-#   sudo systemctl start bot && sudo journalctl -u bot -f
+# Instala o serviço do bot em Ubuntu na Oracle Cloud Ampere A1.
 set -euo pipefail
 
 BOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
@@ -18,14 +12,12 @@ uname -m  # esperado: aarch64
 
 echo "== [2/7] pacotes do sistema (mínimo, sem recommends p/ economizar disco) =="
 sudo apt-get update -qq
-# python + ffmpeg (x264/vp9) + aria2 (download paralelo) + nodejs (desafio JS do yt-dlp) + git
 sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
   python3 python3-venv python3-pip \
   ffmpeg aria2 nodejs git curl ca-certificates procps
 sudo apt-get clean
 sudo rm -rf /var/lib/apt/lists/*
 node --version || echo "AVISO: nodejs ausente — yt-dlp pode falhar em challenge JS"
-# Deno: runtime JS preferido do yt-dlp p/ o challenge EJS do YouTube (tem build ARM64)
 if ! command -v deno >/dev/null; then
   echo "Instalando Deno..."
   curl -fsSL https://deno.land/install.sh | sudo DENO_INSTALL=/usr/local sh \
@@ -45,7 +37,6 @@ fi
 "$VENV/bin/python" -c "import platform; print(platform.machine(), platform.python_version())"
 
 echo "== [4/7] RAM-disk p/ downloads (zero uso de disco + mais rápido) =="
-# /dev/shm na Oracle = metade da RAM (~12GB). 4 downloads de até 2GB cabem com folga.
 sudo mkdir -p /dev/shm/bot-tmp
 sudo chmod 1777 /dev/shm/bot-tmp
 
@@ -67,9 +58,7 @@ fi
 
 echo "== [6/7] systemd (restart automático + limites altos) =="
 sudo cp "$BOT_DIR/oracle/bot.service" /etc/systemd/system/bot.service
-# ajusta usuário e caminho reais (template usa ubuntu/$HOME)
 sudo sed -i "s|^User=.*|User=$(whoami)|; s|^WorkingDirectory=.*|WorkingDirectory=$BOT_DIR|; s|^ExecStart=.*|ExecStart=$VENV/bin/python $BOT_DIR/main.py|" /etc/systemd/system/bot.service
-# journal pequeno p/ não comer disco à toa
 sudo mkdir -p /etc/systemd/journald.conf.d
 echo -e "[Journal]\nSystemMaxUse=100M\nRuntimeMaxUse=100M" | sudo tee /etc/systemd/journald.conf.d/bot.conf >/dev/null
 sudo systemctl daemon-reload

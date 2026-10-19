@@ -140,7 +140,6 @@ async def resolve_post_url(url):
                         url = target
                         continue
                     response.raise_for_status()
-                    # Alguns encurtadores são tratados diretamente pelo yt-dlp.
                     return url if post_kind(url) else None
     except httpx.HTTPError:
         logger.warning("Não foi possível resolver link de %s", original_site)
@@ -170,7 +169,7 @@ def _json_roots(soup):
             parsed = True
         except (ValueError, TypeError):
             pass
-        # O embed antigo atribui o JSON a window.__additionalDataLoaded(...).
+        # JSON atribuído por JavaScript no embed.
         end = len(text or "") if parsed else 0
         for match in re.finditer(r'[\{]', text or ""):
             if match.start() < end:
@@ -181,8 +180,7 @@ def _json_roots(soup):
                 end = match.start() + size
             except ValueError:
                 continue
-        # O embed atual inclui gql_data dentro de uma STRING JSON escapada.
-        # Decodificar strings JSON preserva Unicode e barras de URLs assinadas.
+        # Decodifica gql_data escapado, preservando Unicode e URLs assinadas.
         for match in re.finditer(r'"(?:\\.|[^"\\])*"', text or ""):
             literal = match.group()
             if not any(key in literal for key in ("shortcode_media", "gql_data", "viewer_image")):
@@ -453,7 +451,6 @@ async def _fetch_post_media(url):
             except httpx.HTTPError:
                 continue
         if site == "instagram" and kind in ("post", "video"):
-            # Consulta anônima; não utiliza cookies pessoais nem exige API key.
             response = await _bounded_response(client, "POST", "https://www.instagram.com/graphql/query", browser, data={
                 "doc_id": "8845758582119845",
                 "variables": json.dumps({"shortcode": code, "fetch_comment_count": 0,

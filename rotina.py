@@ -422,8 +422,7 @@ async def cmd_atualizar(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await status.edit_text(f"❌ git pull falhou:\n{log}",
                                    disable_web_page_preview=True)
             return
-        # Um pull anterior pode ter funcionado e o pip falhado. Tentar novamente
-        # precisa concluir instalação e restart mesmo sem commits novos.
+        # Conclui instalação e reinício mesmo quando não há commits novos.
         resumo = ("código já atualizado" if "already up to date" in log.lower()
                   else _resumir_pull(log))
 

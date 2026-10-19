@@ -11,6 +11,7 @@ import functools
 import http.cookiejar
 import httpx
 import tempfile
+from pathlib import Path
 from urllib.parse import urlparse
 import yt_dlp
 from telegram.error import BadRequest, NetworkError
@@ -199,11 +200,7 @@ def start_chat_action(bot, chat_id, action):
 
 
 async def send_with_retry(coro_factory, chat_id, what="envio", retries=3):
-    """Executa coro_factory() com pacing, retry em flood-wait e rede instável.
-
-    coro_factory é um callable sem args que retorna o coroutine do send.
-    Retorna o Message enviado ou levanta a última exceção.
-    """
+    """Executa uma fábrica de envios com pacing e repetição de falhas transitórias."""
     last = None
     for attempt in range(retries + 1):
         await wait_for_send_slot(chat_id)
@@ -225,13 +222,7 @@ async def send_with_retry(coro_factory, chat_id, what="envio", retries=3):
 
 
 async def cookies_doc_handler(update, context):
-    """Troca o cookies.txt: recebe o novo no PV e SUBSTITUI tudo.
-
-    Só documento .txt no privado (e só o dono: OWNER_ID ou ADMIN_ID no .env).
-    Valida formato Netscape, mantém SÓ cookies do youtube (o resto, ex.
-    instagram, é descartado — o bot não usa cookies fora do YouTube),
-    apaga o arquivo atual + backups .bak e salva só o novo. Vale na hora.
-    """
+    """Valida e substitui cookies do YouTube enviados pelo dono no privado."""
     msg = update.message
     if not msg or not msg.document:
         return
@@ -988,6 +979,11 @@ async def _send_post_media(context, chat_id, status_msg, title, url, items, stop
     from contextlib import ExitStack
     if not items:
         return False
+    # Só o servidor na mesma máquina pode ler os arquivos temporários diretamente.
+    bot = getattr(context, 'bot', None)
+    local_paths = (USE_LOCAL_API and getattr(bot, 'local_mode', False) is True
+                   and urlparse(str(getattr(bot, 'base_url', ''))).hostname
+                   in ('localhost', '127.0.0.1', '::1'))
     with tempfile.TemporaryDirectory(prefix='bot-download-', dir=_TMP_BASE) as tmpdir:
         paths = []
         async with httpx.AsyncClient(timeout=60, headers={
@@ -1018,11 +1014,26 @@ async def _send_post_media(context, chat_id, status_msg, title, url, items, stop
                 batch = paths[offset:offset + 10]
 
                 async def send_batch(batch=batch):
+                    nonlocal local_paths
+                    try:
+                        return await submit_batch(batch, local_paths)
+                    except BadRequest:
+                        if not local_paths:
+                            raise
+                        # Um servidor em contêiner pode não compartilhar o diretório do bot.
+                        local_paths = False
+                        return await submit_batch(batch, False)
+
+                async def submit_batch(batch, use_paths):
                     with ExitStack() as st:
                         media = []
                         for i, (kind, p) in enumerate(batch):
-                            f = st.enter_context(open(p, "rb"))
-                            kw = dict(media=InputFile(f, filename=os.path.basename(p), read_file_handle=False))
+                            if use_paths:
+                                upload = Path(p)
+                            else:
+                                f = st.enter_context(open(p, 'rb'))
+                                upload = InputFile(f, filename=os.path.basename(p), read_file_handle=False)
+                            kw = dict(media=upload)
                             if i == 0:
                                 kw.update(caption=base, parse_mode='Markdown')
                             if kind == 'video':
@@ -1093,11 +1104,7 @@ def _fmt_mb(f):
 
 
 def _pick_format(info, cap_h, can_merge):
-    """Escolhe o formato de VÍDEO uma vez a partir da lista (sem baixar).
-
-    Retorna (format_spec, descricao, est_mb). Nunca retorna DASH só-vídeo
-    (vídeo mudo): sem progressivo com áudio, vai de merge bv+ba.
-    """
+    """Retorna formato, descrição e tamanho estimado, exigindo vídeo com áudio."""
     fmts = info.get('formats') or []
 
     def _ok(f, need_audio):

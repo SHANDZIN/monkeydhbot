@@ -86,8 +86,7 @@ def init_db():
             cur.execute("ALTER TABLE packs ADD COLUMN is_default INTEGER DEFAULT 0")
     except Exception:
         pass
-    # A tabela antiga podia memorizar um pack alheio depois de /kang.
-    # Só vínculos com propriedade comprovada entram nesta tabela.
+    # Somente vínculos com propriedade comprovada entram nesta tabela.
     cur.execute("""
         CREATE TABLE IF NOT EXISTS pack_owners (
             pack_name TEXT PRIMARY KEY COLLATE NOCASE,
@@ -263,12 +262,8 @@ def _is_emoji_error(e):
                                or "expected" in msg)
 
 
-
-
 def _texto_menu_kang(pack_type):
     return "📦 <b>Escolha em qual dos seus packs salvar:</b>"
-
-
 
 
 def _fit_pack_name(prefix, uname, bot_username, index=None):
@@ -332,8 +327,6 @@ def _set_matches_type(s, pack_type: str):
         return _sticker_kind(f) == pack_type
     except Exception:
         return True
-
-
 
 
 def _mk_input(data: bytes, filename: str, pack_type: str, emo: str):
@@ -430,14 +423,8 @@ async def _sync_user_packs(bot, user, me, pack_type=None, src=None):
     return out
 
 
-
-
 async def _com_retry(coro_fn, tents=3):
-    """Executa coro_fn() com backoff em erro transitório de rede.
-
-    Erro definitivo (pack cheio, emoji, sem direito) sai na hora;
-    timeout/rede tenta de novo. Evita 'Erro interno' em soluço do Telegram.
-    """
+    """Repete falhas transitórias de rede, propagando rejeições definitivas."""
     last = None
     for tent in range(tents):
         try:
@@ -462,8 +449,6 @@ async def _com_retry(coro_fn, tents=3):
                 continue
             raise
     raise last
-
-
 
 
 async def _create_new(bot, user, me, pack_type: str, emoji, mk, title=None):
@@ -702,7 +687,6 @@ async def _cmd_kang(update, context, *, create_only=False):
     reply = msg if create_only else msg.reply_to_message
     bot = context.bot
     if not reply:
-        # Gerenciamento privado, acessível pelo mesmo /kang.
         if getattr(getattr(msg, "chat", None), "type", None) != "private":
             me = await bot.get_me()
             await msg.reply_text(
@@ -726,8 +710,7 @@ async def _cmd_kang(update, context, *, create_only=False):
         emoji = "😄"
         sticker = getattr(reply, "sticker", None)
         if sticker:
-            # Figurinhas existentes já são válidas no Telegram; preserve .TGS,
-            # .WEBM e transparência usando file_id, sem baixar nem converter.
+            # Preserva formato e transparência de figurinhas existentes usando file_id.
             payload.update(file_id=sticker.file_id, pack_type=_sticker_kind(sticker),
                            src=getattr(sticker, "set_name", None),
                            fid=getattr(sticker, "file_unique_id", None))
