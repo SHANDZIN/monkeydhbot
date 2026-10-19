@@ -61,8 +61,6 @@ def get_cached(url):
 
 
 def _cache_key(url, kind, resolution=None):
-    if kind.startswith('book_'):
-        return json.dumps([url, kind])
     if kind == 'social_title':
         return json.dumps([url, kind])
     if kind == 'media_album':
