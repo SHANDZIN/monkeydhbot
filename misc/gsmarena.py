@@ -1,8 +1,11 @@
 """Busca e consulta de especificações de celulares no GSMArena."""
+import asyncio
 import html
+import json
 import logging
 import re
 import time
+import unicodedata
 import uuid
 
 import httpx
@@ -12,7 +15,6 @@ from telegram.ext import ContextTypes
 
 BASE = "https://m.gsmarena.com/%s"
 logger = logging.getLogger(__name__)
-SEARCH_URL = "results.php3?sQuickSearch=yes&sName=%s"
 DEVICE_URL = "%s.php"
 PER_PAGE = 9
 
@@ -25,6 +27,12 @@ HEADERS = {
 
 _searches = {}
 _inflight = set()
+_catalog = ([], 0.0)
+_catalog_lock = asyncio.Lock()
+
+
+class GSMArenaUnavailable(RuntimeError):
+    pass
 
 
 def _sweep():
@@ -40,37 +48,71 @@ async def _get(path):
                                  follow_redirects=True) as client:
         r = await client.get(BASE % path)
         if r.status_code == 429:
-            raise RuntimeError("ratelimit")
+            raise GSMArenaUnavailable('⏳ GSMArena limitou as buscas (429). Tente novamente em alguns minutos.')
+        if r.status_code == 403:
+            raise GSMArenaUnavailable('⏳ O GSMArena bloqueou temporariamente a consulta. Tente novamente mais tarde.')
         r.raise_for_status()
+        if re.search(r'<title[^>]*>[^<]*(?:turnstile|just a moment|access denied|attention required)', r.text, re.I):
+            raise GSMArenaUnavailable('⏳ O GSMArena está exigindo uma verificação. Tente novamente mais tarde.')
         return r.text
 
 
-async def search_device(query):
-    """Retorna [{'id','name','image','desc'}]."""
-    from urllib.parse import quote_plus
-    doc = BeautifulSoup(await _get(SEARCH_URL % quote_plus(query)), "html.parser")
+def _catalog_devices(raw):
+    try:
+        makers, phones = json.loads(raw)
+    except (ValueError, TypeError) as error:
+        raise GSMArenaUnavailable('⏳ O GSMArena não retornou o catálogo de aparelhos. Tente novamente mais tarde.') from error
+    if not isinstance(makers, dict) or not isinstance(phones, list):
+        raise GSMArenaUnavailable('⏳ O catálogo do GSMArena está indisponível. Tente novamente mais tarde.')
     out = []
-    for li in doc.select(".general-menu li"):
-        a, img, strong = li.find("a"), li.find("img"), li.find("strong")
-        if not a or not strong:
+    for row in phones:
+        if not isinstance(row, list) or len(row) < 5:
             continue
-        href = (a.get("href") or "").strip()
-        if href.endswith(".php"):
-            href = href[:-4]
-        name = re.sub(r"\s+", " ", strong.get_text(" ", strip=True))
-        out.append({
-            "id": href,
-            "name": name,
-            "image": img.get("src", "") if img else "",
-            "desc": img.get("title", "") if img else "",
-        })
+        maker = makers.get(str(row[0]))
+        if not isinstance(maker, str) or not isinstance(row[1], int) or row[1] <= 0 or not isinstance(row[2], str):
+            continue
+        name = f'{maker} {row[2]}'.strip()
+        slug = re.sub(r'[\s/.-]+', '_', name.lower())
+        aliases = row[3] if isinstance(row[3], str) else ''
+        override = row[5] if len(row) > 5 and isinstance(row[5], str) else ''
+        out.append(dict(id=f'{slug}-{row[1]}', name=name, image='', desc=aliases,
+                        words=_words(name + ' ' + aliases + ' ' + override)))
+    if not out:
+        raise GSMArenaUnavailable('⏳ O GSMArena retornou um catálogo vazio. Tente novamente mais tarde.')
     return out
+
+
+def _words(value):
+    value = ''.join(c for c in unicodedata.normalize('NFKD', value.lower().replace('+', ' plus '))
+                    if not unicodedata.combining(c))
+    return set(re.findall(r'[a-z0-9]+', value))
+
+
+async def search_device(query):
+    """Pesquisa no catálogo público utilizado pelo autocompletar do próprio site."""
+    global _catalog
+    terms = _words(query)
+    if not terms:
+        return []
+    async with _catalog_lock:
+        if time.monotonic() >= _catalog[1]:
+            home = await _get('')
+            match = re.search(r'''AUTOCOMPLETE_LIST_URL\s*=\s*["'](/quicksearch-\d+\.jpg)["']''', home)
+            if not match:
+                raise GSMArenaUnavailable('⏳ Não consegui consultar o catálogo do GSMArena. Tente novamente mais tarde.')
+            raw = await _get(match.group(1).lstrip('/'))
+            devices = await asyncio.to_thread(_catalog_devices, raw)
+            _catalog = (devices, time.monotonic() + 3600)
+        return [{k: v for k, v in device.items() if k != 'words'}
+                for device in _catalog[0] if terms <= device['words']]
 
 
 async def fetch_device(device_id):
     """Retorna {'name','url','image','details': {categoria: [(attr, valor)]}}."""
     doc = BeautifulSoup(await _get(DEVICE_URL % device_id), "html.parser")
     h1 = doc.find("h1")
+    if not h1 or not doc.select_one('#specs-list table'):
+        raise GSMArenaUnavailable('⏳ O GSMArena não disponibilizou a ficha técnica. Tente novamente mais tarde.')
     img = doc.select_one(".specs-cp-pic-rating a img")
     details = {}
     for table in doc.select("#specs-list table"):
@@ -216,6 +258,10 @@ async def _show_search(update, query):
     status = await update.message.reply_text("🔍 Buscando no GSMArena...")
     try:
         results = await search_device(query)
+    except GSMArenaUnavailable as error:
+        logger.warning('GSMArena indisponível: %s', error)
+        await status.edit_text(str(error))
+        return
     except Exception as e:
         logger.exception("Falha na busca de celular")
 
@@ -231,6 +277,9 @@ async def _show_search(update, query):
             dev = await fetch_device(results[0]["id"])
             await status.edit_text(format_specs(dev), parse_mode='HTML',
                                    disable_web_page_preview=False)
+        except GSMArenaUnavailable as error:
+            logger.warning('Ficha do GSMArena indisponível: %s', error)
+            await status.edit_text(str(error))
         except Exception as e:
             logger.exception("Falha ao consultar especificações do celular")
             await status.edit_text(f"❌ Erro ao abrir specs: {str(e)[:150]}")
@@ -318,12 +367,17 @@ async def gsm_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 return  # Fechar durante a consulta não pode recriar o painel.
             await query.edit_message_text(format_specs(dev), parse_mode='HTML')
         except Exception as e:
-            logger.exception("Falha ao abrir especificações pelo botão")
+            if isinstance(e, GSMArenaUnavailable):
+                logger.warning('Ficha do GSMArena indisponível: %s', e)
+                text = str(e)
+            else:
+                logger.exception("Falha ao abrir especificações pelo botão")
+                text = f"❌ Erro ao abrir specs: {str(e)[:100]}. Tente novamente."
             if _searches.get(sid) is not entry:
                 return
             kb, _ = _keyboard(entry["results"], int(owner), sid, idx // PER_PAGE + 1)
             await query.edit_message_text(
-                f"❌ Erro ao abrir specs: {str(e)[:100]}. Tente novamente.",
+                text,
                 reply_markup=kb)
             return
         finally:
