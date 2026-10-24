@@ -18,6 +18,7 @@ DB_ROT = os.path.join(BASE_ROT, "rotina.db")
 logger = logging.getLogger(__name__)
 _maintenance_busy = False
 _DB_INIT_LOCK = threading.RLock()
+_ROT_WRITE_LOCK = threading.Lock()
 _DB_SCHEMA_READY = False
 _DB_TIMEOUT_SECONDS = 15.0
 
@@ -132,19 +133,25 @@ async def contar_msg(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 def _registrar_msg(chat_id, tipo, titulo, user_id, nome, dia):
-    conn = _db()
-    try:
-        with conn:
-            conn.execute(
-                "INSERT INTO chats (chat_id, tipo, titulo) VALUES (?,?,?) "
-                "ON CONFLICT(chat_id) DO UPDATE SET tipo=excluded.tipo, titulo=excluded.titulo",
-                (chat_id, tipo, titulo))
-            conn.execute(
-                "INSERT INTO msgs (chat_id, user_id, nome, dia, qtd) VALUES (?,?,?,?,1) "
-                "ON CONFLICT(chat_id, user_id, dia) DO UPDATE SET qtd=qtd+1, nome=excluded.nome",
-                (chat_id, user_id, nome, dia))
-    finally:
-        conn.close()
+    # Serializa as escritas dentro do processo: cada mensagem já chega por
+    # asyncio.to_thread, então sem este lock várias threads disputavam o
+    # mesmo arquivo SQLite e estouravam o busy_timeout (database is locked).
+    # Leituras (_top/_chats_grupo) ficam fora do lock; com WAL elas convivem
+    # com o escritor sem travar o ranking.
+    with _ROT_WRITE_LOCK:
+        conn = _db()
+        try:
+            with conn:
+                conn.execute(
+                    "INSERT INTO chats (chat_id, tipo, titulo) VALUES (?,?,?) "
+                    "ON CONFLICT(chat_id) DO UPDATE SET tipo=excluded.tipo, titulo=excluded.titulo",
+                    (chat_id, tipo, titulo))
+                conn.execute(
+                    "INSERT INTO msgs (chat_id, user_id, nome, dia, qtd) VALUES (?,?,?,?,1) "
+                    "ON CONFLICT(chat_id, user_id, dia) DO UPDATE SET qtd=qtd+1, nome=excluded.nome",
+                    (chat_id, user_id, nome, dia))
+        finally:
+            conn.close()
 
 
 def _top(chat_id, dias, limite=5):
