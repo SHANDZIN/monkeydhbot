@@ -499,6 +499,27 @@ def pode_usar_cookies(url) -> bool:
     return is_youtube_url(url)
 
 
+def _configure_youtube_client(opts: dict, url: str) -> dict:
+    """Escolhe clientes compatíveis com autenticação do YouTube.
+
+    O cliente Android/web/mweb forçado em conjunto pode entrar em conflito com
+    cookies de sessão. Para requests autenticados usamos o cliente web; sem
+    cookies deixamos o yt-dlp selecionar os clientes padrão da versão instalada.
+    A função altera e devolve o próprio dicionário para manter o fluxo existente.
+    """
+    if not is_youtube_url(url):
+        return opts
+    if opts.get('cookiefile'):
+        opts['extractor_args'] = {'youtube': {'player_client': ['web']}}
+    else:
+        args = opts.get('extractor_args')
+        if isinstance(args, dict):
+            args.pop('youtube', None)
+            if not args:
+                opts.pop('extractor_args', None)
+    return opts
+
+
 def base_ydl_opts(extra=None) -> dict:
     opts = {
         'quiet': True,
@@ -518,7 +539,6 @@ def base_ydl_opts(extra=None) -> dict:
 
 
         'js_runtimes': {'deno': {}, 'node': {}},
-        'extractor_args': {'youtube': {'player_client': ['android', 'web', 'mweb', 'web_embedded']}},
     }
     opts.update(impersonate_opt())
     if os.path.exists(cp := find_cookies()):
@@ -1361,6 +1381,7 @@ async def _process_download(update, context, url, status_msg, mode, resolution,
                         print("🔎 extração anônima primeiro (tent. 1 sem cookies)")
                 elif pode_cookies:
                     print("🔁 2ª tentativa com cookies")
+                _configure_youtube_client(opts1, url)
                 try:
                     info = await _extract_info_async(url, opts1, download=False)
                     if info:
@@ -1450,6 +1471,7 @@ async def _process_download(update, context, url, status_msg, mode, resolution,
             ydl_opts.pop('cookiefile', None)
             if pode_cookies:
                 print("🔁 download anônimo primeiro (cookies na reserva)")
+        _configure_youtube_client(ydl_opts, url)
         if mode == 'audio':
             ydl_opts['max_filesize'] = _audio_source_limit()
             ydl_opts['progress_hooks'].insert(0, _source_size_guard(_audio_source_limit()))
@@ -1488,6 +1510,7 @@ async def _process_download(update, context, url, status_msg, mode, resolution,
                         ydl_opts.pop('cookiefile', None)
                     elif pode_cookies:
                         ydl_opts['cookiefile'] = _cookie_path
+                    _configure_youtube_client(ydl_opts, url)
                     continue
                 await asyncio.sleep(2)
 

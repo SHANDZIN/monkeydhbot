@@ -56,6 +56,21 @@ class AudioDownloadTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result.bot.send_audio.call_args.kwargs["audio"].filename.endswith(".mp3"))
         result.extraction.assert_awaited_once()
 
+    async def test_youtube_auth_failure_retries_with_web_client_and_cookies(self):
+        seen = []
+        async def extract(_url, opts, download):
+            seen.append(dict(opts))
+            if len(seen) == 1:
+                raise yt_dlp.utils.DownloadError("Sign in to confirm you’re not a bot")
+            Path(opts["outtmpl"].replace("%(ext)s", "mp3")).write_bytes(b"audio")
+            return {"title": "sample", "ext": "mp3", "duration": 30}
+        result = await self.run_download(extract, cookies=True)
+        self.assertEqual(len(seen), 2)
+        self.assertNotIn("cookiefile", seen[0])
+        self.assertIn("cookiefile", seen[1])
+        self.assertEqual(seen[1]["extractor_args"]["youtube"]["player_client"], ["web"])
+        result.bot.send_audio.assert_awaited_once()
+
     async def test_partial_truthy_result_is_retried_and_never_sent(self):
         calls = []
         async def extract(_url, opts, download):

@@ -5,6 +5,7 @@ import asyncio
 import sqlite3
 import os
 import tempfile
+import threading
 from functools import wraps
 from telegram import Update
 from telegram.ext import ContextTypes
@@ -16,6 +17,9 @@ BASE_ROT = os.path.dirname(os.path.abspath(__file__))
 DB_ROT = os.path.join(BASE_ROT, "rotina.db")
 logger = logging.getLogger(__name__)
 _maintenance_busy = False
+_DB_INIT_LOCK = threading.RLock()
+_DB_SCHEMA_READY = False
+_DB_TIMEOUT_SECONDS = 15.0
 
 
 def _exclusive_maintenance(callback):
@@ -75,16 +79,33 @@ async def _restart_process(status, text):
     os.execv(sys.executable, [sys.executable, os.path.join(BASE_ROT, "main.py")])
 
 def _db():
-    conn = sqlite3.connect(DB_ROT, timeout=0.5)
+    """Abre o banco de rotina com espera por lock e schema inicializado uma vez.
+
+    O handler de mensagens roda em threads; criar tabelas/índices em cada conexão
+    aumenta desnecessariamente a contenção entre mensagens simultâneas.
+    WAL melhora a convivência entre leitores e escritores, enquanto busy_timeout
+    deixa o SQLite aguardar uma transação curta em vez de falhar após 500 ms.
+    """
+    global _DB_SCHEMA_READY
+    conn = sqlite3.connect(DB_ROT, timeout=_DB_TIMEOUT_SECONDS)
     try:
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS msgs "
-            "(chat_id INTEGER, user_id INTEGER, nome TEXT, dia TEXT, qtd INTEGER DEFAULT 0, "
-            "PRIMARY KEY (chat_id, user_id, dia))")
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS chats "
-            "(chat_id INTEGER PRIMARY KEY, tipo TEXT, titulo TEXT)")
-        conn.execute('CREATE INDEX IF NOT EXISTS msgs_por_dia ON msgs(chat_id, dia)')
+        conn.execute(f"PRAGMA busy_timeout = {int(_DB_TIMEOUT_SECONDS * 1000)}")
+        if not _DB_SCHEMA_READY:
+            with _DB_INIT_LOCK:
+                if not _DB_SCHEMA_READY:
+                    # journal_mode é persistente no arquivo; só precisa ser definido
+                    # durante a inicialização, não em cada conexão.
+                    conn.execute("PRAGMA journal_mode = WAL")
+                    conn.execute(
+                        "CREATE TABLE IF NOT EXISTS msgs "
+                        "(chat_id INTEGER, user_id INTEGER, nome TEXT, dia TEXT, qtd INTEGER DEFAULT 0, "
+                        "PRIMARY KEY (chat_id, user_id, dia))")
+                    conn.execute(
+                        "CREATE TABLE IF NOT EXISTS chats "
+                        "(chat_id INTEGER PRIMARY KEY, tipo TEXT, titulo TEXT)")
+                    conn.execute('CREATE INDEX IF NOT EXISTS msgs_por_dia ON msgs(chat_id, dia)')
+                    conn.commit()
+                    _DB_SCHEMA_READY = True
     except BaseException:
         conn.close()
         raise

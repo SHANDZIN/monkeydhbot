@@ -1,5 +1,6 @@
 """Regressões offline: nenhuma chamada real ao Telegram ou a sites."""
 import asyncio
+import concurrent.futures
 import io
 import os
 import sqlite3
@@ -42,6 +43,45 @@ def fmt(fid, height, *, audio=True, video=True, ext="mp4", url=None):
             "vcodec": "h264" if video else "none",
             "acodec": "aac" if audio else "none", "ext": ext,
             "url": url or f"https://cdn.example/{fid}.{ext}"}
+
+
+class RoutineSQLiteConcurrencyTests(unittest.TestCase):
+    def test_concurrent_message_registration_does_not_drop_counts(self):
+        with tempfile.TemporaryDirectory() as td:
+            db_path = str(Path(td, "rotina.db"))
+            with patch.object(rotina, "DB_ROT", db_path), \
+                    patch.object(rotina, "_DB_SCHEMA_READY", False):
+                # Reset the process-wide initialization state for this isolated DB.
+                rotina._DB_SCHEMA_READY = False
+                with concurrent.futures.ThreadPoolExecutor(max_workers=12) as pool:
+                    jobs = [pool.submit(rotina._registrar_msg, -100, "supergroup", "Teste",
+                                        1000 + (i % 5), f"Pessoa {i % 5}", "2026-10-24")
+                            for i in range(120)]
+                    for job in jobs:
+                        job.result(timeout=20)
+                with sqlite3.connect(db_path, timeout=15) as conn:
+                    total = conn.execute("SELECT SUM(qtd) FROM msgs").fetchone()[0]
+                    self.assertEqual(total, 120)
+                    self.assertEqual(conn.execute("PRAGMA journal_mode").fetchone()[0], "wal")
+                rotina._DB_SCHEMA_READY = False
+
+
+class YouTubeClientConfigurationTests(unittest.TestCase):
+    def test_authenticated_youtube_uses_web_client(self):
+        opts = {"cookiefile": "/tmp/cookies.txt", "extractor_args": {
+            "youtube": {"player_client": ["android", "web", "mweb"]}}}
+        self.assertIs(dl._configure_youtube_client(opts, "https://www.youtube.com/watch?v=abc"), opts)
+        self.assertEqual(opts["extractor_args"]["youtube"]["player_client"], ["web"])
+
+    def test_anonymous_youtube_leaves_client_selection_to_ytdlp(self):
+        opts = {"extractor_args": {"youtube": {"player_client": ["android", "web"]}}}
+        dl._configure_youtube_client(opts, "https://youtu.be/abc")
+        self.assertNotIn("extractor_args", opts)
+
+    def test_non_youtube_client_options_are_untouched(self):
+        opts = {"cookiefile": "/tmp/cookies.txt", "extractor_args": {"instagram": {"foo": ["bar"]}}}
+        dl._configure_youtube_client(opts, "https://instagram.com/p/abc")
+        self.assertEqual(opts["extractor_args"]["instagram"]["foo"], ["bar"])
 
 
 class FloodTests(unittest.TestCase):
