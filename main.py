@@ -231,7 +231,12 @@ def main():
     app.add_handler(MessageHandler(
         filters.Document.ALL & filters.ChatType.PRIVATE, cookies_doc_handler, block=False))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, auto_dl, block=False))
-    app.add_handler(MessageHandler(filters.TEXT, contar_msg), group=1)
+    # Conta atividade do usuário, não só texto: foto, vídeo, sticker, voz,
+    # áudio, documento etc. Comandos, mensagens do próprio bot (filtradas em
+    # contar_msg) e avisos de serviço (entrada/saída de membro etc.) continuam
+    # fora da contagem.
+    app.add_handler(MessageHandler(
+        filters.ALL & ~filters.COMMAND & ~filters.StatusUpdate.ALL, contar_msg), group=1)
 
     app.add_error_handler(on_error)
     app.run_polling(drop_pending_updates=False)
