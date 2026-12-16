@@ -1,5 +1,6 @@
 import asyncio
 import html
+import logging
 import os
 import re
 import sqlite3
@@ -15,6 +16,9 @@ from telegram import (
 )
 from telegram.ext import ContextTypes
 from games import safe_name as _safe
+from utils import escrita_autorizada
+
+logger = logging.getLogger(__name__)
 
 BASE_WHISPER = os.path.dirname(os.path.abspath(__file__))
 WHISPER_DB = os.path.join(BASE_WHISPER, "whisper.db")
@@ -82,6 +86,15 @@ def _linha_segredo(row):
 
 
 def whisper_save(sender_id, sender_nome, target, segredo, target_id=None, sender_username=None):
+    with escrita_autorizada() as autorizado:
+        if not autorizado:
+            logger.info("whisper_save pulado durante o restore")
+            return None
+        return _whisper_save_autorizado(sender_id, sender_nome, target, segredo,
+                                       target_id, sender_username)
+
+
+def _whisper_save_autorizado(sender_id, sender_nome, target, segredo, target_id=None, sender_username=None):
     token = uuid.uuid4().hex[:16]
     try:
         conn = _db()
@@ -125,18 +138,25 @@ def whisper_save(sender_id, sender_nome, target, segredo, target_id=None, sender
 
 
 def whisper_get(token):
+    with escrita_autorizada() as autorizado:
+        return _whisper_get_autorizado(token, expirar=autorizado)
+
+
+def _whisper_get_autorizado(token, expirar=True):
     try:
         conn = _db()
         if conn is None:
             return None
         with _WHISPER_LOCK:
             try:
-                conn.execute("DELETE FROM segredos WHERE criado < ?",
-                             (time.time() - SEGREDO_TTL,))
+                if expirar:
+                    conn.execute("DELETE FROM segredos WHERE criado < ?",
+                                 (time.time() - SEGREDO_TTL,))
                 row = conn.execute(
                     "SELECT token, sender_id, sender_nome, sender_username, target, target_id, segredo, criado "
                     "FROM segredos WHERE token=?", (token,)).fetchone()
-                conn.commit()
+                if expirar:
+                    conn.commit()
             finally:
                 conn.close()
         return _linha_segredo(row)
@@ -145,6 +165,14 @@ def whisper_get(token):
 
 
 def whisper_claim(token):
+    with escrita_autorizada() as autorizado:
+        if not autorizado:
+            logger.info("whisper_claim pulado durante o restore")
+            return None
+        return _whisper_claim_autorizado(token)
+
+
+def _whisper_claim_autorizado(token):
     try:
         conn = _db()
         if conn is None:
@@ -168,6 +196,14 @@ def whisper_claim(token):
 def whisper_restore(row):
     if not row:
         return False
+    with escrita_autorizada() as autorizado:
+        if not autorizado:
+            logger.info("whisper_restore pulado durante o restore")
+            return False
+        return _whisper_restore_autorizado(row)
+
+
+def _whisper_restore_autorizado(row):
     try:
         conn = _db()
         if conn is None:
@@ -190,6 +226,14 @@ def whisper_restore(row):
 
 
 def whisper_delete(token):
+    with escrita_autorizada() as autorizado:
+        if not autorizado:
+            logger.info("whisper_delete pulado durante o restore")
+            return False
+        return _whisper_delete_autorizado(token)
+
+
+def _whisper_delete_autorizado(token):
     try:
         conn = _db()
         if conn is None:

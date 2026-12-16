@@ -1228,3 +1228,78 @@ class CatalogoRestoreTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(gsm.asyncio, "sleep", side_effect=dormir):
             await gsm._aguardar_restore()
         self.assertEqual(sum(dormidas), 12)
+
+
+class EscritoresDuranteRestoreTests(unittest.TestCase):
+    def setUp(self):
+        fd, path = tempfile.mkstemp(suffix='.db')
+        os.close(fd)
+        os.unlink(path)
+
+        def cleanup():
+            for suffix in ('', '-wal', '-shm'):
+                if os.path.exists(path + suffix):
+                    os.unlink(path + suffix)
+        self.addCleanup(cleanup)
+        patcher = patch.object(gsm, 'GSM_DB', path)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        from utils import marcar_restore
+        self.addCleanup(marcar_restore, False)
+
+    def test_escritores_pulados_com_restore_ativo_e_normais_fora_dele(self):
+        from utils import marcar_restore
+        device = {'id': 'a-1', 'name': 'Galaxy A', 'maker': 'Samsung'}
+        marcar_restore(True)
+        self.assertEqual(gsm._merge_devices([device]), 0)
+        gsm._state_set('progress', {'mode': 'backfill'})
+        gsm._specs_put('a-1', {'name': 'Galaxy A', 'url': '', 'image': '', 'details': {}})
+        gsm._specs_retry('a-1')
+        marcar_restore(False)
+        self.assertEqual(gsm._load_devices(), [])
+        self.assertIsNone(gsm._state_get('progress'))
+        self.assertIsNone(gsm._specs_get('a-1'))
+        self.assertEqual(gsm._merge_devices([device]), 1)
+        gsm._state_set('progress', {'mode': 'backfill'})
+        gsm._specs_put('a-1', {'name': 'Galaxy A', 'url': '', 'image': '', 'details': {}})
+        self.assertEqual(len(gsm._load_devices()), 1)
+        self.assertEqual(gsm._state_get('progress'), {'mode': 'backfill'})
+        self.assertIsNotNone(gsm._specs_get('a-1'))
+
+    def test_restore_aguarda_escritor_autorizado(self):
+        import threading
+        from utils import marcar_restore, restore_ativo
+        dentro = threading.Event()
+        liberar = threading.Event()
+        ordem = []
+        original = gsm._merge_devices_locked
+
+        def merge_lento(devices, seed=False):
+            dentro.set()
+            liberar.wait(10)
+            resultado = original(devices, seed)
+            ordem.append('escritor')
+            return resultado
+
+        def ativar():
+            marcar_restore(True)
+            ordem.append('restore')
+
+        with patch.object(gsm, '_merge_devices_locked', side_effect=merge_lento):
+            escritor = threading.Thread(
+                target=gsm._merge_devices,
+                args=([{'id': 'a-1', 'name': 'Galaxy A', 'maker': 'Samsung'}],))
+            escritor.start()
+            self.assertTrue(dentro.wait(10))
+            restaurador = threading.Thread(target=ativar)
+            restaurador.start()
+            restaurador.join(0.3)
+            self.assertTrue(restaurador.is_alive())
+            self.assertFalse(restore_ativo())
+            liberar.set()
+            escritor.join(10)
+            restaurador.join(10)
+        self.assertEqual(ordem, ['escritor', 'restore'])
+        self.assertTrue(restore_ativo())
+        marcar_restore(False)
+        self.assertEqual(len(gsm._load_devices()), 1)

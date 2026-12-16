@@ -25,7 +25,7 @@ from telegram import (
 )
 from telegram.ext import ContextTypes, filters
 from telegram.error import BadRequest, NetworkError, RetryAfter
-from utils import owner_id
+from utils import escrita_autorizada, owner_id
 
 DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kang.db")
 logger = logging.getLogger(__name__)
@@ -181,6 +181,14 @@ def _kang_tmp_dir():
 
 
 def init_db():
+    with escrita_autorizada() as autorizado:
+        if not autorizado:
+            logger.info("Init do kang.db pulado durante o restore")
+            return
+        _init_db_autorizado()
+
+
+def _init_db_autorizado():
     with _KANG_WRITE_LOCK, _KANG_INIT_LOCK:
         _init_db_locked()
         _KANG_INITIALIZED_PATHS.add(DB_PATH)
@@ -243,6 +251,14 @@ def get_active_pack(user_id: int, pack_type: str):
 
 
 def save_pack(user_id: int, pack_type: str, pack_name: str, count: int):
+    with escrita_autorizada() as autorizado:
+        if not autorizado:
+            logger.info("save_pack pulado durante o restore")
+            return
+        _save_pack_autorizado(user_id, pack_type, pack_name, count)
+
+
+def _save_pack_autorizado(user_id, pack_type, pack_name, count):
     if not _owns_pack(user_id, pack_name):
         raise PermissionError("Pack não pertence a este usuário.")
     with _KANG_WRITE_LOCK:
@@ -276,6 +292,14 @@ def _limpar_sync_vazio(user_id):
 
 
 def _register_owned_pack(user_id, pack_type, pack_name, count):
+    with escrita_autorizada() as autorizado:
+        if not autorizado:
+            logger.info("Registro de pack adiado durante o restore")
+            raise RuntimeError("restore em andamento")
+        _register_owned_pack_autorizado(user_id, pack_type, pack_name, count)
+
+
+def _register_owned_pack_autorizado(user_id, pack_type, pack_name, count):
     """Só chamar após criar o pack, comprovar nome por ID ou vinculação administrativa."""
     with _KANG_WRITE_LOCK, closing(_connect()) as conn, conn:
         conn.execute("INSERT OR IGNORE INTO pack_owners VALUES (?, ?)", (pack_name, user_id))
@@ -314,6 +338,14 @@ def get_default_pack(user_id):
 
 
 def set_default_pack(user_id, name=None):
+    with escrita_autorizada() as autorizado:
+        if not autorizado:
+            logger.info("set_default_pack pulado durante o restore")
+            return
+        _set_default_pack_autorizado(user_id, name)
+
+
+def _set_default_pack_autorizado(user_id, name=None):
     with _KANG_WRITE_LOCK, closing(_connect()) as conn, conn:
         if name:
             row = conn.execute(
@@ -327,6 +359,14 @@ def set_default_pack(user_id, name=None):
 
 
 def _remember_title(name, title):
+    with escrita_autorizada() as autorizado:
+        if not autorizado:
+            logger.info("Título de pack não gravado durante o restore")
+            return
+        _remember_title_autorizado(name, title)
+
+
+def _remember_title_autorizado(name, title):
     if isinstance(title, str) and title.strip():
         with _KANG_WRITE_LOCK, closing(_connect()) as conn, conn:
             conn.execute("INSERT OR REPLACE INTO pack_titles VALUES (?, ?)", (name, title.strip()[:64]))
@@ -500,6 +540,14 @@ def _fit_pack_name(prefix, uname, bot_username, index=None):
 
 
 def del_pack(user_id: int, pack_type: str, pack_name: str):
+    with escrita_autorizada() as autorizado:
+        if not autorizado:
+            logger.info("del_pack pulado durante o restore")
+            return
+        _del_pack_autorizado(user_id, pack_type, pack_name)
+
+
+def _del_pack_autorizado(user_id, pack_type, pack_name):
     try:
         with _KANG_WRITE_LOCK:
             _del_pack_locked(user_id, pack_type, pack_name)

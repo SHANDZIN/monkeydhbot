@@ -4,6 +4,8 @@ import sqlite3
 import threading
 from contextlib import closing
 
+from utils import escrita_autorizada
+
 logger = logging.getLogger(__name__)
 _SCORES_INIT_LOCK = threading.RLock()
 _SCORES_SCHEMA_PATHS = set()
@@ -35,6 +37,14 @@ def _connect(path):
 
 
 def register(path, results, chave=None):
+    with escrita_autorizada() as autorizado:
+        if not autorizado:
+            logger.info("Placar não gravado durante o restore")
+            return False
+        return _register(path, results, chave)
+
+
+def _register(path, results, chave=None):
     """Confirma todos os jogadores juntos; um banco indisponível não trava o fim do jogo."""
     vistos = set()
     unicos = []

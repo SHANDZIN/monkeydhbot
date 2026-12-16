@@ -10,6 +10,7 @@ import threading
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
 from games import persistencia
+from utils import escrita_autorizada
 from games import apagar_mensagem, editar_final, nao_modificada, safe_name as _safe
 
 TAM = 5
@@ -176,6 +177,14 @@ def _top5():
 
 
 def _salva_recorde(uid, nome, segundos):
+    with escrita_autorizada() as autorizado:
+        if not autorizado:
+            logger.info("Recorde não gravado durante o restore")
+            return False
+        return _salva_recorde_autorizado(uid, nome, segundos)
+
+
+def _salva_recorde_autorizado(uid, nome, segundos):
     with _MINAS_WRITE_LOCK:
         conn = _db()
         try:
@@ -198,7 +207,9 @@ async def _registrar_pendente(tok, g):
         g['placar_registrado'] = False
         return False
     try:
-        await asyncio.to_thread(_salva_recorde, *pend)
+        if await asyncio.to_thread(_salva_recorde, *pend) is False:
+            g['placar_registrado'] = False
+            return False
     except sqlite3.Error:
         logger.exception("Falha ao salvar o recorde do minado")
         g['placar_registrado'] = False

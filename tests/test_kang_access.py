@@ -402,3 +402,33 @@ class KangHardeningAccessTests(unittest.IsolatedAsyncioTestCase):
         self.bot.add_sticker_to_set.assert_awaited_once()
         self.assertEqual(sorted(results), [False, True])
         self.assertEqual(kang._pack_locks, {})
+
+
+class KangDuranteRestoreTests(unittest.TestCase):
+    def setUp(self):
+        import utils
+        self.utils = utils
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        patcher = patch.object(kang, "DB_PATH", str(Path(self.tmp.name, "kang.db")))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.addCleanup(utils.marcar_restore, False)
+        kang.init_db()
+        kang._register_owned_pack(10, "static", "a_dono_by_testbot", 1)
+
+    def test_escritas_puladas_com_restore_ativo(self):
+        self.utils.marcar_restore(True)
+        kang.save_pack(10, "static", "a_dono_by_testbot", 99)
+        kang.set_default_pack(10, "a_dono_by_testbot")
+        kang._remember_title("a_dono_by_testbot", "Titulo")
+        kang.del_pack(10, "static", "a_dono_by_testbot")
+        with self.assertRaises(RuntimeError):
+            kang._register_owned_pack(10, "video", "v_dono_by_testbot", 1)
+        self.utils.marcar_restore(False)
+        self.assertEqual(kang.get_active_pack(10, "static"),
+                         ("a_dono_by_testbot", 1))
+        self.assertIsNone(kang.get_default_pack(10))
+        kang.save_pack(10, "static", "a_dono_by_testbot", 5)
+        self.assertEqual(kang.get_active_pack(10, "static"),
+                         ("a_dono_by_testbot", 5))

@@ -13,6 +13,7 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
 from telegram.error import BadRequest, NetworkError, RetryAfter, TelegramError
 from games import persistencia
+from utils import escrita_autorizada
 from games import apagar_mensagem, nao_modificada, safe_name as _safe
 
 PARES = ['🍎', '🚗', '🐶', '⚽', '🌙', '⭐', '🎈', '🎮']
@@ -359,6 +360,14 @@ def _top5():
 
 
 def _salva_recorde(uid, nome, jogadas, segundos):
+    with escrita_autorizada() as autorizado:
+        if not autorizado:
+            logger.info("Recorde não gravado durante o restore")
+            return False
+        return _salva_recorde_autorizado(uid, nome, jogadas, segundos)
+
+
+def _salva_recorde_autorizado(uid, nome, jogadas, segundos):
     with _MEM_WRITE_LOCK:
         conn = _db()
         try:
@@ -384,7 +393,9 @@ async def _registrar_pendente(tok, g):
         g['placar_registrado'] = False
         return False
     try:
-        await asyncio.to_thread(_salva_recorde, *pend)
+        if await asyncio.to_thread(_salva_recorde, *pend) is False:
+            g['placar_registrado'] = False
+            return False
     except sqlite3.Error:
         logger.exception("Falha ao salvar o recorde da memória")
         g['placar_registrado'] = False

@@ -17,7 +17,7 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
 
 from misc.gpu import GPUUnavailable, fetch_gpu_details, format_gpu, is_gpu_query, search_gpu
-from utils import restore_ativo
+from utils import escrita_autorizada, restore_ativo
 
 BASE = "https://m.gsmarena.com/%s"
 logger = logging.getLogger(__name__)
@@ -437,6 +437,14 @@ def _valid_makers(raw):
 
 
 def _state_set(key, value):
+    with escrita_autorizada() as autorizado:
+        if not autorizado:
+            logger.info('Estado do catálogo não gravado durante o restore')
+            return
+        _state_set_locked(key, value)
+
+
+def _state_set_locked(key, value):
     with _DB_LOCK:
         conn = _db()
         try:
@@ -449,6 +457,14 @@ def _state_set(key, value):
 
 
 def _merge_devices(devices, seed=False):
+    with escrita_autorizada() as autorizado:
+        if not autorizado:
+            logger.info('Catálogo GSMArena não gravado durante o restore')
+            return 0
+        return _merge_devices_locked(devices, seed)
+
+
+def _merge_devices_locked(devices, seed=False):
     flag = 1 if seed else 0
     rows = [(d['id'], d['name'][:200], d.get('maker', '')[:80],
              d.get('desc', '')[:700], d.get('image', '')[:1000], flag, flag, flag)
@@ -968,6 +984,14 @@ def _specs_get(device_id):
 
 
 def _specs_put(device_id, payload):
+    with escrita_autorizada() as autorizado:
+        if not autorizado:
+            logger.info('Cache de ficha não gravado durante o restore')
+            return
+        _specs_put_locked(device_id, payload)
+
+
+def _specs_put_locked(device_id, payload):
     now = time.time()
     with _DB_LOCK:
         conn = _db()
@@ -994,6 +1018,14 @@ def _specs_put(device_id, payload):
 
 
 def _specs_retry(device_id):
+    with escrita_autorizada() as autorizado:
+        if not autorizado:
+            logger.info('Retry de ficha não gravado durante o restore')
+            return
+        _specs_retry_locked(device_id)
+
+
+def _specs_retry_locked(device_id):
     with _DB_LOCK:
         conn = _db()
         try:

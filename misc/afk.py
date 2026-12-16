@@ -1,6 +1,7 @@
 import asyncio
 import html
 import json
+import logging
 import math
 import os
 import re
@@ -10,6 +11,9 @@ import time
 from telegram import Update
 from telegram.ext import ContextTypes
 from games import safe_name as _safe
+from utils import escrita_autorizada
+
+logger = logging.getLogger(__name__)
 
 BASE_AFK = os.path.dirname(os.path.abspath(__file__))
 AFK_DB = os.path.join(BASE_AFK, "afk.db")
@@ -118,6 +122,14 @@ def _linha(row):
 
 
 def afk_set(user_id, nome, username, motivo):
+    with escrita_autorizada() as autorizado:
+        if not autorizado:
+            logger.info("afk_set pulado durante o restore")
+            return False
+        return _afk_set_autorizado(user_id, nome, username, motivo)
+
+
+def _afk_set_autorizado(user_id, nome, username, motivo):
     try:
         conn = _db()
         if conn is None:
@@ -182,6 +194,14 @@ def afk_get_by_username(username):
 
 
 def afk_clear(user_id):
+    with escrita_autorizada() as autorizado:
+        if not autorizado:
+            logger.info("afk_clear pulado durante o restore")
+            return None
+        return _afk_clear_autorizado(user_id)
+
+
+def _afk_clear_autorizado(user_id):
     try:
         conn = _db()
         if conn is None:
@@ -204,6 +224,14 @@ def afk_clear(user_id):
 
 
 def afk_add_mention(user_id, uid, nome, username=None):
+    with escrita_autorizada() as autorizado:
+        if not autorizado:
+            logger.info("Menção AFK não gravada durante o restore")
+            return afk_get(user_id)
+        return _afk_add_mention_autorizado(user_id, uid, nome, username)
+
+
+def _afk_add_mention_autorizado(user_id, uid, nome, username=None):
     try:
         conn = _db()
         if conn is None:

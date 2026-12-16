@@ -656,3 +656,31 @@ class TestAfkSlapCorrecoes3(unittest.IsolatedAsyncioTestCase):
         with patch.object(afk_mod.sqlite3, "connect", return_value=conn):
             self.assertIsNone(afk_mod._db())
         self.assertTrue(conn.fechada)
+
+
+class AfkDuranteRestoreTests(unittest.TestCase):
+    def setUp(self):
+        import utils
+        self.utils = utils
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self._old = afk_mod.AFK_DB
+        afk_mod.AFK_DB = os.path.join(tmp.name, "afk.db")
+        afk_mod._AFK_SCHEMA.clear()
+        afk_mod._afk_ids = set()
+        afk_mod._afk_ids_db = None
+        self.addCleanup(setattr, afk_mod, "AFK_DB", self._old)
+        self.addCleanup(afk_mod._AFK_SCHEMA.clear)
+        self.addCleanup(utils.marcar_restore, False)
+
+    def test_escritas_puladas_com_restore_ativo(self):
+        self.assertTrue(afk_mod.afk_set(1, "Ana", "ana", ""))
+        self.utils.marcar_restore(True)
+        self.assertFalse(afk_mod.afk_set(2, "Bob", "bob", ""))
+        self.assertIsNone(afk_mod.afk_clear(1))
+        row = afk_mod.afk_add_mention(1, 3, "Cid")
+        self.assertIsNotNone(row)
+        self.assertEqual(row["mencoes"], [])
+        self.utils.marcar_restore(False)
+        self.assertIsNone(afk_mod.afk_get(2))
+        self.assertIsNotNone(afk_mod.afk_clear(1))

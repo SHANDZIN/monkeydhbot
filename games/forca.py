@@ -8,6 +8,7 @@ import threading
 import time
 import uuid
 from games.scores import register, leaderboard
+from utils import escrita_autorizada
 from games import editar_final, nao_modificada, persistencia, safe_name as _safe_nome
 import unicodedata
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
@@ -401,6 +402,14 @@ def _tentar_pendentes_forca(exceto=None):
 
 
 def _salvar_jogo_forca(jogo, geracao=None):
+    with escrita_autorizada() as autorizado:
+        if not autorizado:
+            logger.info("Jogo da forca não salvo durante o restore")
+            return False
+        return _salvar_jogo_forca_autorizado(jogo, geracao)
+
+
+def _salvar_jogo_forca_autorizado(jogo, geracao=None):
     try:
         if jogo is None or jogo.chat_id is None or jogo.msg_id is None:
             return False
@@ -430,6 +439,18 @@ def _salvar_jogo_forca(jogo, geracao=None):
 
 
 def _apagar_jogo_forca(owner_id):
+    with escrita_autorizada() as autorizado:
+        if autorizado:
+            return _apagar_jogo_forca_autorizado(owner_id)
+    chave = (FORCA_JOGOS_DB, owner_id)
+    with _FORCA_JOGOS_LOCK:
+        _FORCA_GERACOES[chave] = _geracao_forca(owner_id) + 1
+        _FORCA_APAGAR_PENDENTES.add(chave)
+    logger.info("Apagar jogo da forca adiado durante o restore")
+    return False
+
+
+def _apagar_jogo_forca_autorizado(owner_id):
     chave = (FORCA_JOGOS_DB, owner_id)
     with _FORCA_JOGOS_LOCK:
         _FORCA_GERACOES[chave] = _geracao_forca(owner_id) + 1
@@ -466,9 +487,15 @@ def _instante(valor):
 
 
 def _carregar_jogos_forca():
+    with escrita_autorizada() as autorizado:
+        return _carregar_jogos_forca_autorizado(autorizado)
+
+
+def _carregar_jogos_forca_autorizado(autorizado=True):
     try:
         with _FORCA_JOGOS_LOCK:
-            _tentar_pendentes_forca()
+            if autorizado:
+                _tentar_pendentes_forca()
             conn = _forca_jogos_db()
             try:
                 rows = conn.execute(f"SELECT {_COLUNAS} FROM jogos").fetchall()
@@ -576,11 +603,12 @@ def _carregar_jogos_forca():
                     _FORCA_SALVOS[(FORCA_JOGOS_DB, owner_id)] = json.dumps(
                         _valores_forca(jogo))
                     validos.append((owner_id, jogo))
-                for owner_id in remover:
-                    conn.execute("DELETE FROM jogos WHERE owner_id=?", (owner_id,))
-                    _FORCA_SALVOS.pop((FORCA_JOGOS_DB, owner_id), None)
-                if remover:
-                    conn.commit()
+                if autorizado:
+                    for owner_id in remover:
+                        conn.execute("DELETE FROM jogos WHERE owner_id=?", (owner_id,))
+                        _FORCA_SALVOS.pop((FORCA_JOGOS_DB, owner_id), None)
+                    if remover:
+                        conn.commit()
             finally:
                 conn.close()
     except Exception:

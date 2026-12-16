@@ -253,6 +253,87 @@ class RotinaDuranteRestoreTests(unittest.TestCase):
             finally:
                 conn.close()
 
+    def test_substituicao_real_do_arquivo_com_escritor_concorrente(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = os.path.join(tmp, "rotina.db")
+            novo = os.path.join(tmp, "novo.db")
+            dentro = threading.Event()
+            liberar = threading.Event()
+            ordem = []
+            self.addCleanup(liberar.set)
+            self.addCleanup(utils.marcar_restore, False)
+            self.addCleanup(rotina._fechar_write_conn)
+            with mock.patch.object(rotina, "DB_ROT", db):
+                rotina._registrar_msg(-1, "group", "A", 1, "Nome",
+                                      "2026-12-16")
+                rotina._fechar_write_conn()
+            with mock.patch.object(rotina, "DB_ROT", novo):
+                rotina._registrar_msg(-3, "group", "B", 3, "Nome",
+                                      "2026-12-16")
+                rotina._fechar_write_conn()
+            db_real = rotina._db
+            chamadas = []
+
+            def db_controlado(*args, **kwargs):
+                chamadas.append(1)
+                if len(chamadas) == 1:
+                    dentro.set()
+                    if not liberar.wait(timeout=10):
+                        raise AssertionError("escritor não foi liberado")
+                return db_real(*args, **kwargs)
+
+            def escritor():
+                rotina._registrar_msg(-2, "group", "Antes", 2, "Nome",
+                                      "2026-12-16")
+                ordem.append(("escritor", utils.restore_ativo()))
+
+            def ativar_restore():
+                utils.marcar_restore(True)
+                ordem.append(("restore_ativado", utils.restore_ativo()))
+
+            with mock.patch.object(rotina, "DB_ROT", db), \
+                    mock.patch.object(rotina, "_db",
+                                      side_effect=db_controlado):
+                t1 = threading.Thread(target=escritor)
+                t1.start()
+                self.assertTrue(dentro.wait(timeout=10))
+                t2 = threading.Thread(target=ativar_restore)
+                t2.start()
+                self.assertTrue(_esperar_ativacao_pendente())
+                self.assertFalse(utils.restore_ativo())
+                liberar.set()
+                for t in (t1, t2):
+                    t.join(timeout=10)
+                    self.assertFalse(t.is_alive())
+                self.assertEqual(ordem, [("escritor", False),
+                                         ("restore_ativado", True)])
+                rotina._fechar_write_conn()
+                for sufixo in ("", "-wal", "-shm"):
+                    try:
+                        os.unlink(db + sufixo)
+                    except OSError:
+                        pass
+                os.replace(novo, db)
+                rotina._registrar_msg(-4, "group", "Meio", 4, "Nome",
+                                      "2026-12-16")
+                utils.marcar_restore(False)
+                rotina._registrar_msg(-5, "group", "Pos", 5, "Nome",
+                                      "2026-12-16")
+                rotina._fechar_write_conn()
+            conn = sqlite3.connect(db)
+            try:
+                self.assertEqual(
+                    conn.execute("PRAGMA integrity_check").fetchone()[0],
+                    "ok")
+                self.assertEqual(conn.execute(
+                    "SELECT chat_id, titulo FROM chats ORDER BY chat_id"
+                ).fetchall(), [(-5, "Pos"), (-3, "B")])
+                self.assertEqual(conn.execute(
+                    "SELECT chat_id, qtd FROM msgs ORDER BY chat_id"
+                ).fetchall(), [(-5, 1), (-3, 1)])
+            finally:
+                conn.close()
+
 
 def _esperar_ativacao_pendente():
     limite = time.monotonic() + 10

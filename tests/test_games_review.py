@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, Mock, patch
 from telegram.error import BadRequest, TelegramError
 
 import lobby
+import utils
 from games import damas, editar_final, forca, memoria, minas, persistencia, scores, velha
 
 
@@ -427,6 +428,48 @@ class MemoriaRecordeRestartTests(unittest.TestCase):
             salva.assert_called_once_with(1, "A", 8, 10)
             self.assertEqual(destino["tok"]["placar_pendente"], [])
             persistencia._SCHEMA.discard(path)
+
+
+class JogosRestoreGateTests(unittest.TestCase):
+    def setUp(self):
+        self.addCleanup(utils.marcar_restore, False)
+
+    def test_persistencia_e_placar_pulam_durante_restore(self):
+        with tempfile.TemporaryDirectory() as td:
+            jogos_db = os.path.join(td, "jogos.db")
+            placar_db = os.path.join(td, "placar.db")
+            persistencia._SCHEMA.discard(jogos_db)
+            scores._SCORES_SCHEMA_PATHS.discard(placar_db)
+            game = {"status": "playing", "criado_em": time.time()}
+            self.assertTrue(persistencia.salvar(jogos_db, "tok", game))
+            utils.marcar_restore(True)
+            self.assertFalse(persistencia.salvar(
+                jogos_db, "tok2", game))
+            self.assertFalse(persistencia.apagar(jogos_db, "tok"))
+            self.assertFalse(scores.register(placar_db, [(1, "Ana", "v")], "k1"))
+            utils.marcar_restore(False)
+            self.assertEqual(set(persistencia.carregar(jogos_db, 7200)), set())
+            self.assertTrue(scores.register(placar_db, [(1, "Ana", "v")], "k1"))
+            self.assertEqual(scores.leaderboard(placar_db), [("Ana", 1, 0, 0)])
+            persistencia._SCHEMA.discard(jogos_db)
+            scores._SCORES_SCHEMA_PATHS.discard(placar_db)
+
+    def test_recordes_pulam_durante_restore(self):
+        with tempfile.TemporaryDirectory() as td:
+            mem_db = os.path.join(td, "memoria.db")
+            minas_db = os.path.join(td, "minas.db")
+            with patch.object(memoria, "DB_MEM", mem_db), \
+                    patch.object(memoria, "_DB_MEM_SCHEMA_READY", False), \
+                    patch.object(minas, "DB_MINAS", minas_db), \
+                    patch.object(minas, "_DB_MINAS_SCHEMA_READY", False):
+                utils.marcar_restore(True)
+                self.assertFalse(memoria._salva_recorde(1, "Ana", 8, 10))
+                self.assertFalse(minas._salva_recorde(1, "Ana", 10))
+                utils.marcar_restore(False)
+                self.assertTrue(memoria._salva_recorde(1, "Ana", 8, 10))
+                self.assertTrue(minas._salva_recorde(1, "Ana", 10))
+                self.assertEqual(memoria._top5(), [("Ana", 8, 10)])
+                self.assertEqual(minas._top5(), [("Ana", 10)])
 
 
 if __name__ == "__main__":

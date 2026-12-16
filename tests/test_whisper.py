@@ -616,3 +616,32 @@ class TestWhisperTeto(unittest.TestCase):
         conn.commit()
         conn.close()
         self.assertIsNone(wh.whisper_claim(vivos[-1]))
+
+
+class WhisperDuranteRestoreTests(unittest.TestCase):
+    def setUp(self):
+        import utils
+        self.utils = utils
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self._old = wh.WHISPER_DB
+        wh.WHISPER_DB = os.path.join(tmp.name, "whisper.db")
+        wh._WHISPER_SCHEMA.clear()
+        wh._DIR_CACHE = None
+        self.addCleanup(setattr, wh, "WHISPER_DB", self._old)
+        self.addCleanup(wh._WHISPER_SCHEMA.clear)
+        self.addCleanup(setattr, wh, "_DIR_CACHE", None)
+        self.addCleanup(utils.marcar_restore, False)
+
+    def test_escritas_puladas_com_restore_ativo(self):
+        token = wh.whisper_save(1, "Ana", "bob", "oi", target_id=2)
+        self.assertIsNotNone(token)
+        self.utils.marcar_restore(True)
+        self.assertIsNone(wh.whisper_save(1, "Ana", "bob", "outro", target_id=2))
+        self.assertIsNone(wh.whisper_claim(token))
+        self.assertFalse(wh.whisper_delete(token))
+        self.assertIsNotNone(wh.whisper_get(token))
+        self.utils.marcar_restore(False)
+        row = wh.whisper_claim(token)
+        self.assertIsNotNone(row)
+        self.assertEqual(row["segredo"], "oi")

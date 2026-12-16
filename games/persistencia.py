@@ -7,6 +7,8 @@ import threading
 import time
 from contextlib import asynccontextmanager
 
+from utils import escrita_autorizada
+
 logger = logging.getLogger(__name__)
 _LOCK = threading.RLock()
 _SCHEMA = set()
@@ -87,6 +89,14 @@ def _tentar_pendentes(exceto=None):
 
 
 def salvar(path, tok, g, geracao_esperada=None):
+    with escrita_autorizada() as autorizado:
+        if not autorizado:
+            logger.info("Jogo persistido não salvo durante o restore | tok=%s", tok)
+            return False
+        return _salvar(path, tok, g, geracao_esperada)
+
+
+def _salvar(path, tok, g, geracao_esperada=None):
     chave = (path, tok)
     if geracao_esperada is None:
         geracao_esperada = geracao(path, tok)
@@ -113,6 +123,18 @@ def salvar(path, tok, g, geracao_esperada=None):
 
 
 def apagar(path, tok):
+    with escrita_autorizada() as autorizado:
+        if autorizado:
+            return _apagar(path, tok)
+    chave = (path, tok)
+    with _LOCK:
+        _GERACOES[chave] = geracao(path, tok) + 1
+        _APAGAR_PENDENTES.add(chave)
+    logger.info("Apagar jogo persistido adiado durante o restore | tok=%s", tok)
+    return False
+
+
+def _apagar(path, tok):
     chave = (path, tok)
     with _LOCK:
         _GERACOES[chave] = geracao(path, tok) + 1
@@ -308,9 +330,15 @@ async def preparar_criacao(jogos, limite, path, dono, uid, apagar,
 
 
 def carregar(path, ttl, validar=None):
+    with escrita_autorizada() as autorizado:
+        return _carregar(path, ttl, validar, autorizado)
+
+
+def _carregar(path, ttl, validar=None, autorizado=True):
     try:
         with _LOCK:
-            _tentar_pendentes()
+            if autorizado:
+                _tentar_pendentes()
             conn = _db(path)
             try:
                 rows = conn.execute("SELECT tok, estado FROM jogos").fetchall()
@@ -337,11 +365,12 @@ def carregar(path, ttl, validar=None):
                         remover.append(tok)
                         continue
                     validos.append((tok, g))
-                for tok in remover:
-                    conn.execute("DELETE FROM jogos WHERE tok=?", (tok,))
-                    _SALVOS.pop((path, tok), None)
-                if remover:
-                    conn.commit()
+                if autorizado:
+                    for tok in remover:
+                        conn.execute("DELETE FROM jogos WHERE tok=?", (tok,))
+                        _SALVOS.pop((path, tok), None)
+                    if remover:
+                        conn.commit()
                 for tok, g in validos:
                     _SALVOS[(path, tok)] = json.dumps(para_json(g), sort_keys=True)
             finally:
