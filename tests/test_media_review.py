@@ -527,3 +527,124 @@ class CacheDuranteRestoreTests(unittest.TestCase):
         fastpath.set_cached("https://example.com/3", "FID3", "video")
         self.assertIsNone(
             fastpath.get_cached_kind("https://example.com/3", "video"))
+
+
+class InstrumentacaoMidiaTests(unittest.IsolatedAsyncioTestCase):
+    async def _rodar_worker(self, job):
+        fila = asyncio.Queue()
+        fila.put_nowait(job)
+        registrar = Mock()
+        with patch.object(dl, "download_queue", fila), \
+                patch.object(dl, "registrar", registrar), \
+                patch.object(dl, "restore_ativo", return_value=False), \
+                patch.object(dl, "process_download", AsyncMock()), \
+                patch.object(dl, "active_downloads", set()), \
+                patch.object(dl, "cancel_tokens", {}):
+            worker = asyncio.create_task(dl.download_worker())
+            try:
+                await asyncio.wait_for(fila.join(), 10)
+            finally:
+                worker.cancel()
+                await asyncio.gather(worker, return_exceptions=True)
+        return registrar
+
+    async def test_job_carimbado_registra_espera_da_fila(self):
+        job = dl.carimbar_job((NS(), NS(), "https://example.com/v", NS(),
+                               "video", "720", "T", 999))
+        job = job[:8] + (job[8] - 2.0,)
+        registrar = await self._rodar_worker(job)
+        chamadas = dict(registrar.call_args_list)
+        self.assertIn("fila_espera", [c.args[0] for c in
+                                      registrar.call_args_list])
+        espera = [c.args[1] for c in registrar.call_args_list
+                  if c.args[0] == "fila_espera"][0]
+        self.assertGreaterEqual(espera, 2.0)
+        self.assertEqual(len(chamadas), len(registrar.call_args_list))
+
+    async def test_job_sem_carimbo_nao_registra_espera(self):
+        job = (NS(), NS(), "https://example.com/v", NS(), "video", "720",
+               "T", 999)
+        registrar = await self._rodar_worker(job)
+        self.assertNotIn("fila_espera",
+                         [c.args[0] for c in registrar.call_args_list])
+
+    async def test_tmpfs_registra_espera(self):
+        orc = dl._OrcamentoTmp(teto_mb=8192, margem_mb=0, espera_max=1,
+                               livre_mb=lambda: 100000, poll=0.01)
+        registrar = Mock()
+        with patch.object(dl, "registrar", registrar):
+            self.assertEqual(await orc.adquirir(2048), 2048)
+        registrar.assert_called_once()
+        self.assertEqual(registrar.call_args.args[0], "tmpfs_espera")
+
+    async def test_linha_de_tempos_sem_url_e_conversao_real(self):
+        registrar = Mock()
+
+        async def baixar(url, opts, tmpdir, *args, **kwargs):
+            Path(tmpdir, "media.m4a").write_bytes(b"audio")
+            return True, {"title": "sample", "ext": "m4a"}, ""
+
+        async def preparar(temp_file, tmpdir, title, info, deadline=None):
+            await asyncio.sleep(0.06)
+            destino = Path(tmpdir, "media.mp3")
+            destino.write_bytes(b"mp3")
+            return str(destino)
+
+        url = "https://www.youtube.com/watch?v=abcdefghijk"
+        with patch.object(dl, "registrar", registrar), \
+                patch.object(dl, "base_ydl_opts",
+                             side_effect=lambda extra=None, url=None:
+                             dict(extra or {})), \
+                patch.object(dl, "has_ffmpeg", return_value=True), \
+                patch.object(dl, "has_aria2c", return_value=False), \
+                patch.object(dl, "pode_usar_cookies", return_value=False), \
+                patch.object(dl, "_download_with_retries",
+                             side_effect=baixar), \
+                patch.object(dl, "_prepare_mp3", side_effect=preparar), \
+                patch.object(dl, "_audio_thumbnail",
+                             AsyncMock(return_value=None)), \
+                patch.object(dl, "_send_downloaded", AsyncMock()), \
+                patch.object(dl, "edit_status", AsyncMock()), \
+                self.assertLogs(dl.logger, level="INFO") as logs:
+            await dl._process_download(
+                NS(effective_chat=NS(id=1)), NS(bot=NS()), url,
+                NS(delete=AsyncMock()), "audio", None, "sample", Mock())
+        linha = [r.getMessage() for r in logs.records
+                 if r.getMessage().startswith("⏱️")]
+        self.assertEqual(len(linha), 1)
+        self.assertNotIn(url, linha[0])
+        self.assertNotIn("abcdefghijk", linha[0])
+        self.assertIn("plataforma=youtube", linha[0])
+        self.assertIn("conversão: 0.1s", linha[0])
+        nomes = [c.args[0] for c in registrar.call_args_list]
+        self.assertIn("download", nomes)
+        self.assertIn("conversao", nomes)
+
+    async def test_upload_fora_da_espera_da_capa(self):
+        registrar = Mock()
+        sent = NS(caption="ok", caption_entities=[], audio=None,
+                  edit_caption=AsyncMock())
+        bot = NS(send_audio=AsyncMock(return_value=sent))
+
+        async def capa_lenta():
+            await asyncio.sleep(0.05)
+            return None
+
+        with tempfile.TemporaryDirectory() as td:
+            arquivo = Path(td, "media.mp3")
+            arquivo.write_bytes(b"mp3")
+            with patch.object(dl, "registrar", registrar), \
+                    patch.object(dl, "wait_for_send_slot", AsyncMock()):
+                await dl._send_downloaded(
+                    NS(bot=bot), 1, NS(delete=AsyncMock()), str(arquivo),
+                    "sample", {}, "audio", td, time.time() - 100,
+                    "https://example.com/v", None, 0, Mock(),
+                    thumb_task=asyncio.create_task(capa_lenta()))
+        nomes = [c.args[0] for c in registrar.call_args_list]
+        self.assertIn("capa_espera", nomes)
+        self.assertIn("upload", nomes)
+        capa = [c.args[1] for c in registrar.call_args_list
+                if c.args[0] == "capa_espera"][0]
+        self.assertGreaterEqual(capa, 0.05)
+        legenda = sent.edit_caption.call_args.args[0]
+        self.assertIn("⬆️ 0s", legenda)

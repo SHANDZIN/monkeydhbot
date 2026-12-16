@@ -189,7 +189,7 @@ async def _baixar_social(update, context, alvo, *, checar_cooldown=True):
     uid = update.effective_user.id
     chat_id = _chat_id(update, msg)
 
-    from media.downloader import download_queue, active_downloads, cancel_tokens, reservar_job, liberar_job
+    from media.downloader import download_queue, active_downloads, cancel_tokens, reservar_job, liberar_job, carimbar_job, registrar_profundidade_fila
     from media.fastpath import try_fast_send
 
     agora = time.time()
@@ -235,7 +235,7 @@ async def _baixar_social(update, context, alvo, *, checar_cooldown=True):
         if not reservar_job(uid):
             await status.edit_text("⏳ Você já tem 5 downloads na fila. Aguarde alguns terminarem.")
             return False
-        tup = (update, context, alvo, status, 'video', '720', 'Mídia', uid)
+        tup = carimbar_job((update, context, alvo, status, 'video', '720', 'Mídia', uid))
         ctok = uuid.uuid4().hex[:6]
         while ctok in cancel_tokens:
             ctok = uuid.uuid4().hex[:6]
@@ -243,6 +243,7 @@ async def _baixar_social(update, context, alvo, *, checar_cooldown=True):
         cancel_tokens[ctok] = {'job': tup, 'owner': uid}
         try:
             download_queue.put_nowait(tup)
+            registrar_profundidade_fila()
         except QueueFull:
             active_downloads.discard((alvo, 'video'))
             liberar_job(uid)

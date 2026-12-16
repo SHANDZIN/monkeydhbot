@@ -56,12 +56,12 @@ class ConstrucaoAplicacaoTests(unittest.TestCase):
         self.assertIn(main.on_error, app.error_handlers)
         self.assertEqual({grupo: len(handlers)
                           for grupo, handlers in app.handlers.items()},
-                         {0: 32, 1: 1, 2: 1, 3: 1, 4: 1})
+                         {0: 33, 1: 1, 2: 1, 3: 1, 4: 1})
         comandos = {comando for handler in app.handlers[0]
                     for comando in getattr(handler, "commands", ())}
         self.assertEqual(comandos, {
             "afk", "atualizar", "backup", "chatbot", "help", "jogar", "kang",
-            "logs", "reiniciar", "restaurar", "slap", "specs", "speed",
+            "logs", "perf", "reiniciar", "restaurar", "slap", "specs", "speed",
             "start", "yt",
         })
 
@@ -102,7 +102,7 @@ class StartupShutdownTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertLogs(level="WARNING"):
                     await main.on_startup(app)
                 tasks = app.bot_data["_background_tasks"]
-                self.assertEqual(len(tasks), 6)
+                self.assertEqual(len(tasks), 7)
                 self.assertTrue(all(not task.done() for task in tasks))
                 for mock in restauradores.values():
                     mock.assert_called_once_with()

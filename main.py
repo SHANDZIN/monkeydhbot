@@ -46,6 +46,7 @@ from misc.slap import cmd_slap
 from misc.transcribe import voice_transcribe
 from settings import telegram_api_config
 from dispatch import MessageUpdateProcessor
+from metricas import cmd_perf, monitor_loop
 
 warnings.filterwarnings("ignore", message="Tasks created via `Application.create_task`")
 
@@ -162,6 +163,7 @@ async def on_startup(app):
     for i in range(N_DL_WORKERS):
         tasks.append(app.create_task(_supervisionar(f"download-{i}", download_worker)))
     tasks.append(app.create_task(_supervisionar("manutencao", system_maintenance)))
+    tasks.append(app.create_task(monitor_loop()))
     tasks.append(app.create_task(_supervisionar("rotina", lambda: rotina_loop(app))))
     tasks.append(app.create_task(_supervisionar("catalogo", catalog_loop)))
     for restaurar in (restaurar_jogos_forca, restaurar_jogos_velha, restaurar_jogos_damas,
@@ -319,6 +321,7 @@ def main():
     app.add_handler(CommandHandler("specs", cmd_specs))
     app.add_handler(CommandHandler("backup", cmd_backup, block=False))
     app.add_handler(CommandHandler("logs", cmd_logs, block=False))
+    app.add_handler(CommandHandler("perf", cmd_perf, block=False))
     app.add_handler(CommandHandler("restaurar", cmd_restaurar, block=False))
     app.add_handler(CommandHandler("reiniciar", cmd_restart, block=False))
     app.add_handler(CommandHandler("atualizar", cmd_atualizar, block=False))

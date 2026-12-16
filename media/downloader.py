@@ -28,8 +28,28 @@ from media.social import (PostAccessError, PostMedia, fetch_post_images, fetch_p
                           platform, post_kind, resolve_threads_post_url, UA as _UA_EMBED)
 from settings import telegram_api_config
 from utils import owner_id, restore_ativo
+try:
+    from metricas import registrar
+except ImportError:
+    def registrar(nome, segundos):
+        pass
 
 logger = logging.getLogger(__name__)
+
+
+def _registrar_metrica(nome, segundos):
+    try:
+        registrar(nome, max(0.0, float(segundos)))
+    except Exception:
+        pass
+
+
+def carimbar_job(tup):
+    return tuple(tup) + (time.monotonic(),)
+
+
+def registrar_profundidade_fila():
+    _registrar_metrica("fila_profundidade", download_queue.qsize())
 _monotonic = time.monotonic
 
 def _int_env(key, default):
@@ -99,10 +119,12 @@ class _OrcamentoTmp:
         self.poll = poll
 
     async def adquirir(self, mb):
+        inicio = time.monotonic()
         if mb > self.teto_mb:
             logger.warning(
                 "Reserva temporária de %sMB maior que o orçamento "
                 "configurado de %sMB; download recusado", mb, self.teto_mb)
+            _registrar_metrica("tmpfs_espera", time.monotonic() - inicio)
             return None
         limite = time.monotonic() + self.espera_max
         async with self.cond:
@@ -112,6 +134,8 @@ class _OrcamentoTmp:
                         livre is not None
                         and livre >= self.margem_mb + self.usado + mb):
                     self.usado += mb
+                    _registrar_metrica("tmpfs_espera",
+                                       time.monotonic() - inicio)
                     return mb
                 restante = limite - time.monotonic()
                 if restante <= 0:
@@ -119,6 +143,8 @@ class _OrcamentoTmp:
                         "Sem espaço temporário: reserva de %sMB, usado %sMB, "
                         "livre %sMB, margem %sMB", mb, self.usado, livre,
                         self.margem_mb)
+                    _registrar_metrica("tmpfs_espera",
+                                       time.monotonic() - inicio)
                     return None
                 try:
                     await asyncio.wait_for(self.cond.wait(),
@@ -1934,6 +1960,8 @@ async def _send_post_media(context, chat_id, status_msg, title, url, items, stop
                         messages = await asyncio.wait_for(
                             send_with_retry(send_batch, chat_id, 'envio mídia social'),
                             timeout=max(0, deadline - _monotonic()))
+                        _registrar_metrica("upload",
+                                           time.time() - upload_started)
                     except asyncio.TimeoutError:
                         raise RuntimeError(
                             'download-timeout: limite de tempo do download excedido') from None
@@ -2207,6 +2235,9 @@ async def download_worker():
                     if len(data) >= 5:
                         active_downloads.discard((data[2], data[4]))
                 continue
+            if len(data) > 8 and isinstance(data[8], (int, float)):
+                _registrar_metrica("fila_espera",
+                                   time.monotonic() - data[8])
             liberado = await _aguardar_fim_restore()
             chave = (data[2], data[4])
             _running_downloads[chave] = _running_downloads.get(chave, 0) + 1
@@ -2481,6 +2512,7 @@ async def _send_downloaded(context, chat_id, status_msg, final_path, title, info
     base = truncate_caption(f"✅ **{md_esc(title[:200])}**\n⏱️ ⬇️ {t_dl:.0f}s")
     thumb_path = None
     if mode == 'audio':
+        inicio_capa = time.monotonic()
         try:
             espera = max(0, min(20, deadline - time.monotonic()))
             thumb_path = await asyncio.wait_for(
@@ -2489,17 +2521,24 @@ async def _send_downloaded(context, chat_id, status_msg, final_path, title, info
         except Exception:
             logger.warning("Capa do áudio indisponível; enviando sem capa")
             thumb_path = None
+        _registrar_metrica("capa_espera", time.monotonic() - inicio_capa)
+
+    t_upload = [None]
 
     async def _enviar(factory, what):
         restante = deadline - time.monotonic()
         if restante <= 0:
             raise TimeoutError('download-timeout: limite de tempo do download excedido')
+        inicio = time.monotonic()
+        t_upload[0] = time.time()
         try:
-            return await asyncio.wait_for(send_with_retry(factory, chat_id, what),
-                                          timeout=restante)
+            resultado = await asyncio.wait_for(
+                send_with_retry(factory, chat_id, what), timeout=restante)
         except asyncio.TimeoutError:
             raise TimeoutError(
                 'download-timeout: limite de tempo do download excedido') from None
+        _registrar_metrica("upload", time.monotonic() - inicio)
+        return resultado
     try:
         from telegram import InputFile
         from contextlib import ExitStack
@@ -2533,7 +2572,7 @@ async def _send_downloaded(context, chat_id, status_msg, final_path, title, info
                     )
 
             m = await _enviar(_send_audio, "envio áudio")
-            await _marca_tempo(m, t0, t_dl)
+            await _marca_tempo(m, t_upload[0] or t0, 0)
         elif mode == 'video' and extension == '.mp4':
             logger.info(f"📤 enviando: {os.path.getsize(final_path)/(1024*1024):.2f}MB")
 
@@ -2551,7 +2590,7 @@ async def _send_downloaded(context, chat_id, status_msg, final_path, title, info
                     )
 
             m = await _enviar(_send_video, "envio vídeo")
-            await _marca_tempo(m, t0, t_dl)
+            await _marca_tempo(m, t_upload[0] or t0, 0)
 
         else:
             # WebM/Opus/etc. conservam o formato real, inclusive sem ffmpeg.
@@ -2565,7 +2604,7 @@ async def _send_downloaded(context, chat_id, status_msg, final_path, title, info
                         caption=base, parse_mode='Markdown',
                         write_timeout=600, read_timeout=600)
             m = await _enviar(_send_document, "envio arquivo")
-            await _marca_tempo(m, t0, t_dl)
+            await _marca_tempo(m, t_upload[0] or t0, 0)
 
         try:
             from media.fastpath import set_cached
@@ -2690,6 +2729,7 @@ async def _process_download(update, context, url, status_msg, mode, resolution,
                 return
 
             t_extract = time.time() - t0
+            _registrar_metrica("extracao", t_extract)
 
             if platform(url) in ('instagram', 'facebook', 'x', 'tiktok'):
                 items = _metadata_post_media(info, url)
@@ -2786,7 +2826,7 @@ async def _process_download(update, context, url, status_msg, mode, resolution,
             info = _first_entry(dl_info)
 
         t_download = time.time() - t0 - t_extract
-        logger.info(f"⏱️ extração: {t_extract:.1f}s • download: {t_download:.1f}s • conversão: {t_conv:.1f}s | url={url}")
+        _registrar_metrica("download", t_download)
 
         title = (txt(info.get("title", title_hint))
                  if isinstance(info, dict) else txt(title_hint)) or "media"
@@ -2836,6 +2876,7 @@ async def _process_download(update, context, url, status_msg, mode, resolution,
                 await _fail("audio-conversion: falha ao preparar MP3")
                 return
             t_conv = time.time() - t0_conv
+            _registrar_metrica("conversao", t_conv)
             logger.info(f"🎧 MP3 pronto: {t_conv:.1f}s (sem redução automática de qualidade).")
 
         size_mb = os.path.getsize(final_path) / (1024 * 1024)
@@ -2853,8 +2894,11 @@ async def _process_download(update, context, url, status_msg, mode, resolution,
                 dur = float((info.get("duration") if info else 0) or 0)
             except (ValueError, TypeError):
                 dur = 0
+            t0_conv = time.time()
             try:
                 novo = await _comprimir(final_path, tmpdir, dur, deadline=deadline)
+                t_conv = time.time() - t0_conv
+                _registrar_metrica("conversao", t_conv)
             except Exception as e:
                 await _cancel_thumb(thumb_task)
                 if 'download-timeout' in str(e):
@@ -2873,6 +2917,10 @@ async def _process_download(update, context, url, status_msg, mode, resolution,
                 stop_action()
                 return
 
+        logger.info(
+            f"⏱️ extração: {t_extract:.1f}s • download: {t_download:.1f}s • "
+            f"conversão: {t_conv:.1f}s | plataforma={platform(url) or 'youtube'} "
+            f"tipo={mode}")
         await _send_downloaded(context, chat_id, status_msg, final_path, title, info,
                                mode, tmpdir, t0, url, resolution, cap_h, stop_action,
                                thumb_task=thumb_task, deadline=deadline)

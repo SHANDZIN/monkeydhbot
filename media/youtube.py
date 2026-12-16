@@ -20,6 +20,7 @@ from telegram.ext import ContextTypes
 from media.downloader import (
     base_ydl_opts, md_esc, edit_status,
     download_queue, active_downloads, cancel_tokens, reservar_job, liberar_job,
+    carimbar_job, registrar_profundidade_fila,
     pool_busca, txt,
     send_with_retry, is_youtube_url, url_publica, url_publica_com_dns,
     info_urls_publicas,
@@ -508,10 +509,11 @@ async def _download_selection(update, context, query, url, mode, res, title, ses
         if not reservar_job(query.from_user.id):
             await edit_status(status, "⏳ Você já tem 5 downloads na fila. Aguarde alguns terminarem.")
             return False
-        tup = (update, context, url, status, mode, res, title, query.from_user.id)
+        tup = carimbar_job((update, context, url, status, mode, res, title, query.from_user.id))
         cancel_tokens[ctok] = {'job': tup, 'owner': query.from_user.id}
         try:
             download_queue.put_nowait(tup)
+            registrar_profundidade_fila()
         except asyncio.QueueFull:
             liberar_job(query.from_user.id)
             cancel_tokens.pop(ctok, None)
@@ -608,10 +610,12 @@ async def _enqueue_playlist(update, context, query, session):
             continue
         active_downloads.add((url, 'audio'))
         try:
-            tup = (update, context, url, _StatusFaixa(query.message, chat_id),
-                   'audio', '720', title, query.from_user.id)
+            tup = carimbar_job((update, context, url,
+                                _StatusFaixa(query.message, chat_id),
+                                'audio', '720', title, query.from_user.id))
             try:
                 download_queue.put_nowait(tup)
+                registrar_profundidade_fila()
             except BaseException:
                 active_downloads.discard((url, 'audio'))
                 liberar_job(query.from_user.id)

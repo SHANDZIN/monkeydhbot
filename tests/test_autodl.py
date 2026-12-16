@@ -63,6 +63,10 @@ class TestAutoDlUnresolved(unittest.IsolatedAsyncioTestCase):
         downloader.cancel_tokens = {}
         downloader.reservar_job = lambda uid, limite=5: True
         downloader.liberar_job = lambda uid: None
+        downloader.carimbar_job = lambda tup: tuple(tup) + (123.0,)
+        self.profundidades = []
+        downloader.registrar_profundidade_fila = (
+            lambda: self.profundidades.append(len(self.queue.jobs)))
         sys.modules["media.downloader"] = downloader
         fastpath = types.ModuleType("media.fastpath")
         fastpath.try_fast_send = AsyncMock(return_value=False)
@@ -84,6 +88,8 @@ class TestAutoDlUnresolved(unittest.IsolatedAsyncioTestCase):
         self.assertIn("⬇️ Baixando mídia...", msg.replies)
         self.assertEqual(len(self.queue.jobs), 1)
         self.assertEqual(self.queue.jobs[0][2], "https://www.facebook.com/share/v/1CJo77TWWQ/")
+        self.assertEqual(self.queue.jobs[0][-1], 123.0)
+        self.assertEqual(self.profundidades, [1])
 
     async def test_resolved_link_queues_resolved(self):
         autodl.resolve_post_url = AsyncMock(

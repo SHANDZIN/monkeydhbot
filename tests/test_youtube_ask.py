@@ -139,6 +139,8 @@ class ShortsStillAutoTests(unittest.IsolatedAsyncioTestCase):
         downloader.cancel_tokens = {}
         downloader.reservar_job = lambda uid, limite=5: True
         downloader.liberar_job = lambda uid: None
+        downloader.carimbar_job = lambda tup: tup + (123.0,)
+        downloader.registrar_profundidade_fila = lambda: None
         sys.modules["media.downloader"] = downloader
         fastpath = types.ModuleType("media.fastpath")
         fastpath.try_fast_send = AsyncMock(return_value=False)
