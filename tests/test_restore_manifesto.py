@@ -4,6 +4,7 @@ import json
 import os
 import sqlite3
 import tempfile
+import threading
 import time
 import unittest
 import zipfile
@@ -11,6 +12,7 @@ from unittest import mock
 
 import rotina
 import utils
+from media import fastpath
 
 
 def _criar_rotina(path, titulo):
@@ -160,6 +162,147 @@ class BloqueioRestoreTests(unittest.TestCase):
                 self.assertFalse(utils.restore_ativo())
         finally:
             utils.marcar_restore(False)
+
+
+def _esperar_ativacao_pendente():
+    limite = time.monotonic() + 10
+    while time.monotonic() < limite:
+        with utils._restore_cond:
+            if utils._restore_escritores_esperando > 0:
+                return True
+        time.sleep(0.005)
+    return False
+
+
+class LimpezaDuranteRestoreTests(unittest.IsolatedAsyncioTestCase):
+    def _cache_com_expirado(self, td):
+        path = os.path.join(td, "media_cache.db")
+        conn = sqlite3.connect(path)
+        try:
+            conn.execute(
+                "CREATE TABLE cache (url TEXT PRIMARY KEY, file_id TEXT, "
+                "kind TEXT, ts REAL)")
+            conn.execute(
+                "INSERT INTO cache VALUES ('https://example.com/v', 'FID', "
+                "'video', 0)")
+            conn.commit()
+        finally:
+            conn.close()
+        return path
+
+    def _linhas_cache(self, path):
+        conn = sqlite3.connect(path)
+        try:
+            return conn.execute("SELECT COUNT(*) FROM cache").fetchone()[0]
+        finally:
+            conn.close()
+
+    async def test_delete_e_vacuum_nao_executam_com_restore_ativo(self):
+        with tempfile.TemporaryDirectory() as td:
+            cache = self._cache_com_expirado(td)
+            utils.marcar_restore(True)
+            self.addCleanup(utils.marcar_restore, False)
+            with mock.patch.dict(os.environ, {"BOT_TMPDIR": td}), \
+                    mock.patch.object(fastpath, "DB_PATH", cache), \
+                    mock.patch.object(rotina, "_db_files",
+                                      return_value=[cache]), \
+                    mock.patch.object(rotina, "_vacuum") as vacuum:
+                self.assertEqual(await rotina.limpeza_diaria(), {})
+            vacuum.assert_not_called()
+            self.assertEqual(self._linhas_cache(cache), 1)
+
+    async def test_restore_aguarda_vacuum_e_pula_os_seguintes(self):
+        with tempfile.TemporaryDirectory() as td:
+            db1 = os.path.join(td, "um.db")
+            db2 = os.path.join(td, "dois.db")
+            chamadas = []
+            dentro = threading.Event()
+            liberar = threading.Event()
+            restore_concluido = threading.Event()
+            self.addCleanup(liberar.set)
+            self.addCleanup(utils.marcar_restore, False)
+
+            def vacuum_controlado(path):
+                if path == db1:
+                    dentro.set()
+                    if not liberar.wait(timeout=10):
+                        raise AssertionError("vacuum não foi liberado")
+                chamadas.append((path, utils.restore_ativo()))
+                return 10
+
+            def ativar_restore():
+                utils.marcar_restore(True)
+                restore_concluido.set()
+
+            with mock.patch.dict(os.environ, {"BOT_TMPDIR": td}), \
+                    mock.patch.object(fastpath, "DB_PATH",
+                                      os.path.join(td, "ausente.db")), \
+                    mock.patch.object(rotina, "_db_files",
+                                      return_value=[db1, db2]), \
+                    mock.patch.object(rotina, "_vacuum",
+                                      side_effect=vacuum_controlado):
+                tarefa = asyncio.create_task(rotina.limpeza_diaria())
+                self.assertTrue(await asyncio.to_thread(dentro.wait, 10))
+                thread = threading.Thread(target=ativar_restore)
+                thread.start()
+                self.assertTrue(
+                    await asyncio.to_thread(_esperar_ativacao_pendente))
+                self.assertFalse(restore_concluido.is_set())
+                liberar.set()
+                res = await asyncio.wait_for(tarefa, 10)
+                thread.join(timeout=10)
+                self.assertFalse(thread.is_alive())
+            self.assertEqual(chamadas, [(db1, False)])
+            self.assertEqual(res, {"um.db": 10})
+            self.assertTrue(utils.restore_ativo())
+
+    async def test_restore_aguarda_delete_e_vacuum_nao_executa(self):
+        with tempfile.TemporaryDirectory() as td:
+            cache = self._cache_com_expirado(td)
+            dentro = threading.Event()
+            liberar = threading.Event()
+            restore_concluido = threading.Event()
+            self.addCleanup(liberar.set)
+            self.addCleanup(utils.marcar_restore, False)
+            connect_real = sqlite3.connect
+            ordem = []
+
+            def connect_controlado(*args, **kwargs):
+                dentro.set()
+                if not liberar.wait(timeout=10):
+                    raise AssertionError("delete não foi liberado")
+                ordem.append(("delete", utils.restore_ativo()))
+                return connect_real(*args, **kwargs)
+
+            def ativar_restore():
+                utils.marcar_restore(True)
+                ordem.append(("restore_ativado", utils.restore_ativo()))
+                restore_concluido.set()
+
+            with mock.patch.dict(os.environ, {"BOT_TMPDIR": td}), \
+                    mock.patch.object(fastpath, "DB_PATH", cache), \
+                    mock.patch.object(rotina, "_db_files",
+                                      return_value=[cache]), \
+                    mock.patch.object(rotina, "_vacuum") as vacuum, \
+                    mock.patch.object(sqlite3, "connect",
+                                      side_effect=connect_controlado):
+                tarefa = asyncio.create_task(rotina.limpeza_diaria())
+                self.assertTrue(await asyncio.to_thread(dentro.wait, 10))
+                thread = threading.Thread(target=ativar_restore)
+                thread.start()
+                self.assertTrue(
+                    await asyncio.to_thread(_esperar_ativacao_pendente))
+                self.assertFalse(restore_concluido.is_set())
+                liberar.set()
+                res = await asyncio.wait_for(tarefa, 10)
+                thread.join(timeout=10)
+                self.assertFalse(thread.is_alive())
+            vacuum.assert_not_called()
+            self.assertEqual(res, {"cache_rows": 1})
+            self.assertEqual(ordem, [("delete", False),
+                                     ("restore_ativado", True)])
+            self.assertEqual(self._linhas_cache(cache), 0)
+            self.assertTrue(utils.restore_ativo())
 
 
 class BloqueioRestoreAsyncTests(unittest.IsolatedAsyncioTestCase):

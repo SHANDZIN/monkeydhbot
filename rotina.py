@@ -15,7 +15,8 @@ import zipfile
 from functools import wraps
 from telegram import Update
 from telegram.ext import ContextTypes
-from utils import RESTORE_MAX_SEGUNDOS, marcar_restore, owner_id, restore_ativo, versao_bot
+from utils import (RESTORE_MAX_SEGUNDOS, escrita_autorizada, marcar_restore,
+                   owner_id, restore_ativo, versao_bot)
 from diagnostics import flush_pendentes, redact
 from games import safe_name
 from misc.casal import _falantes, membros_atuais, mensagem_casal, obter_casal
@@ -794,22 +795,29 @@ async def limpeza_diaria():
         res = {}
         try:
             from media.fastpath import DB_PATH, CACHE_TTL
-            if os.path.exists(DB_PATH):
-                conn = sqlite3.connect(DB_PATH, timeout=15)
-                try:
-                    cur = conn.execute(
-                        "DELETE FROM cache WHERE ts < ?",
-                        (time.time() - CACHE_TTL,))
-                    res["cache_rows"] = cur.rowcount
-                    conn.commit()
-                finally:
-                    conn.close()
+            with escrita_autorizada() as autorizado:
+                if not autorizado or _restore_busy:
+                    logger.info("🧹 expiração do cache pulada: "
+                                "restauração em andamento")
+                elif os.path.exists(DB_PATH):
+                    conn = sqlite3.connect(DB_PATH, timeout=15)
+                    try:
+                        cur = conn.execute(
+                            "DELETE FROM cache WHERE ts < ?",
+                            (time.time() - CACHE_TTL,))
+                        res["cache_rows"] = cur.rowcount
+                        conn.commit()
+                    finally:
+                        conn.close()
         except Exception:
             logger.exception("Falha ao expirar cache")
         for p in _db_files():
-            if _restore_em_andamento():
-                break
-            sz = _vacuum(p)
+            with escrita_autorizada() as autorizado:
+                if not autorizado or _restore_busy:
+                    logger.info("🧹 VACUUM interrompido: "
+                                "restauração em andamento")
+                    break
+                sz = _vacuum(p)
             if sz >= 0:
                 res[os.path.basename(p)] = sz
 
