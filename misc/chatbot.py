@@ -9,7 +9,7 @@ import sqlite3
 import time
 from pathlib import Path
 
-from utils import owner_id
+from utils import escrita_autorizada, owner_id
 
 BASE = Path(__file__).resolve().parent.parent
 DB = BASE / "rotina.db"
@@ -98,14 +98,18 @@ async def chatbot_ativo_async(chat_id):
 
 
 def _definir_ativo(chat_id, ativo, db_path=None):
-    conn = _db(db_path)
-    try:
-        with conn:
-            conn.execute("INSERT OR REPLACE INTO chatbot_config VALUES (?,?)", (chat_id, 1 if ativo else 0))
-    finally:
-        conn.close()
-    if db_path is None:
-        _guardar_ativo((str(DB), chat_id), ativo)
+    with escrita_autorizada() as autorizado:
+        if not autorizado:
+            logger.info("Config do chatbot não gravada durante o restore")
+            return
+        conn = _db(db_path)
+        try:
+            with conn:
+                conn.execute("INSERT OR REPLACE INTO chatbot_config VALUES (?,?)", (chat_id, 1 if ativo else 0))
+        finally:
+            conn.close()
+        if db_path is None:
+            _guardar_ativo((str(DB), chat_id), ativo)
 
 
 async def _chamar_ia(corpo, url, headers=None):

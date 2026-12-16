@@ -205,38 +205,40 @@ _chats_vistos = {}
 
 def _registrar_msg(chat_id, tipo, titulo, user_id, nome, dia):
     global _write_conn, _write_conn_db
-    if _restore_em_andamento():
-        return
-    with _ROT_WRITE_LOCK:
-        if _write_conn is None or _write_conn_db != DB_ROT:
-            if _write_conn is not None:
-                _write_conn.close()
-            _write_conn = _db(check_same_thread=False)
-            _write_conn_db = DB_ROT
-        conn = _write_conn
-        pendente = None
-        try:
-            with conn:
-                if _chats_vistos.get((DB_ROT, chat_id)) != (tipo, titulo):
+    with escrita_autorizada() as autorizado:
+        if not autorizado or _restore_busy:
+            logger.info("Escrita pulada durante o restore: contagem de mensagens")
+            return
+        with _ROT_WRITE_LOCK:
+            if _write_conn is None or _write_conn_db != DB_ROT:
+                if _write_conn is not None:
+                    _write_conn.close()
+                _write_conn = _db(check_same_thread=False)
+                _write_conn_db = DB_ROT
+            conn = _write_conn
+            pendente = None
+            try:
+                with conn:
+                    if _chats_vistos.get((DB_ROT, chat_id)) != (tipo, titulo):
+                        conn.execute(
+                            "INSERT INTO chats (chat_id, tipo, titulo) VALUES (?,?,?) "
+                            "ON CONFLICT(chat_id) DO UPDATE SET tipo=excluded.tipo, titulo=excluded.titulo",
+                            (chat_id, tipo, titulo))
+                        pendente = (tipo, titulo)
                     conn.execute(
-                        "INSERT INTO chats (chat_id, tipo, titulo) VALUES (?,?,?) "
-                        "ON CONFLICT(chat_id) DO UPDATE SET tipo=excluded.tipo, titulo=excluded.titulo",
-                        (chat_id, tipo, titulo))
-                    pendente = (tipo, titulo)
-                conn.execute(
-                    "INSERT INTO msgs (chat_id, user_id, nome, dia, qtd) VALUES (?,?,?,?,1) "
-                    "ON CONFLICT(chat_id, user_id, dia) DO UPDATE SET qtd=qtd+1, nome=excluded.nome",
-                    (chat_id, user_id, nome, dia))
-            if pendente is not None:
-                _chats_vistos.pop((DB_ROT, chat_id), None)
-                _chats_vistos[(DB_ROT, chat_id)] = pendente
-                while len(_chats_vistos) > 1000:
-                    _chats_vistos.pop(next(iter(_chats_vistos)), None)
-        except Exception:
-            _write_conn = None
-            _write_conn_db = None
-            conn.close()
-            raise
+                        "INSERT INTO msgs (chat_id, user_id, nome, dia, qtd) VALUES (?,?,?,?,1) "
+                        "ON CONFLICT(chat_id, user_id, dia) DO UPDATE SET qtd=qtd+1, nome=excluded.nome",
+                        (chat_id, user_id, nome, dia))
+                if pendente is not None:
+                    _chats_vistos.pop((DB_ROT, chat_id), None)
+                    _chats_vistos[(DB_ROT, chat_id)] = pendente
+                    while len(_chats_vistos) > 1000:
+                        _chats_vistos.pop(next(iter(_chats_vistos)), None)
+            except Exception:
+                _write_conn = None
+                _write_conn_db = None
+                conn.close()
+                raise
 
 
 def _top(chat_id, dias, limite=5):
@@ -301,61 +303,67 @@ def _chat_morto(error):
 
 
 def _esquecer_chat(chat_id):
-    if _restore_em_andamento():
-        return
-    with _ROT_WRITE_LOCK:
-        try:
-            conn = _db()
+    with escrita_autorizada() as autorizado:
+        if not autorizado or _restore_busy:
+            logger.info("Escrita pulada durante o restore: esquecer chat")
+            return
+        with _ROT_WRITE_LOCK:
             try:
-                with conn:
-                    conn.execute("DELETE FROM chats WHERE chat_id=?", (chat_id,))
-            finally:
-                conn.close()
-        except Exception:
-            logger.warning("Não foi possível esquecer o chat %s", chat_id, exc_info=True)
-        _chats_vistos.pop((DB_ROT, chat_id), None)
+                conn = _db()
+                try:
+                    with conn:
+                        conn.execute("DELETE FROM chats WHERE chat_id=?", (chat_id,))
+                finally:
+                    conn.close()
+            except Exception:
+                logger.warning("Não foi possível esquecer o chat %s", chat_id, exc_info=True)
+            _chats_vistos.pop((DB_ROT, chat_id), None)
 
 def _migrar_chat_id(antigo, novo):
-    if not antigo or not novo or antigo == novo or _restore_em_andamento():
+    if not antigo or not novo or antigo == novo:
         return False
-    with _ROT_WRITE_LOCK:
-        conn = _db()
-        try:
-            conn.execute(f"PRAGMA busy_timeout = {int(_DB_TIMEOUT_SECONDS * 1000)}")
-            tabelas = {row[0] for row in conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table'")}
-            with conn:
-                conn.execute(
-                    "INSERT INTO msgs (chat_id, user_id, nome, dia, qtd) "
-                    "SELECT ?, user_id, nome, dia, qtd FROM msgs WHERE chat_id=? "
-                    "ON CONFLICT(chat_id, user_id, dia) DO UPDATE SET "
-                    "qtd=qtd+excluded.qtd, nome=excluded.nome", (novo, antigo))
-                conn.execute("DELETE FROM msgs WHERE chat_id=?", (antigo,))
-                conn.execute(
-                    "INSERT INTO chats (chat_id, tipo, titulo) "
-                    "SELECT ?, 'supergroup', titulo FROM chats WHERE chat_id=? "
-                    "ON CONFLICT(chat_id) DO UPDATE SET tipo='supergroup', "
-                    "titulo=excluded.titulo", (novo, antigo))
-                conn.execute("DELETE FROM chats WHERE chat_id=?", (antigo,))
-                if "casal" in tabelas:
+    with escrita_autorizada() as autorizado:
+        if not autorizado or _restore_busy:
+            logger.info("Escrita pulada durante o restore: migração de chat")
+            return False
+        with _ROT_WRITE_LOCK:
+            conn = _db()
+            try:
+                conn.execute(f"PRAGMA busy_timeout = {int(_DB_TIMEOUT_SECONDS * 1000)}")
+                tabelas = {row[0] for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'")}
+                with conn:
                     conn.execute(
-                        "INSERT OR IGNORE INTO casal "
-                        "(chat_id, dia, user_a, nome_a, user_b, nome_b) "
-                        "SELECT ?, dia, user_a, nome_a, user_b, nome_b "
-                        "FROM casal WHERE chat_id=?", (novo, antigo))
-                    conn.execute("DELETE FROM casal WHERE chat_id=?", (antigo,))
-                if "chatbot_config" in tabelas:
+                        "INSERT INTO msgs (chat_id, user_id, nome, dia, qtd) "
+                        "SELECT ?, user_id, nome, dia, qtd FROM msgs WHERE chat_id=? "
+                        "ON CONFLICT(chat_id, user_id, dia) DO UPDATE SET "
+                        "qtd=qtd+excluded.qtd, nome=excluded.nome", (novo, antigo))
+                    conn.execute("DELETE FROM msgs WHERE chat_id=?", (antigo,))
                     conn.execute(
-                        "INSERT OR IGNORE INTO chatbot_config (chat_id, ativo) "
-                        "SELECT ?, ativo FROM chatbot_config WHERE chat_id=?",
-                        (novo, antigo))
-                    conn.execute(
-                        "DELETE FROM chatbot_config WHERE chat_id=?", (antigo,))
-        finally:
-            conn.close()
-        _chats_vistos.pop((DB_ROT, antigo), None)
-        _chats_vistos.pop((DB_ROT, novo), None)
-    return True
+                        "INSERT INTO chats (chat_id, tipo, titulo) "
+                        "SELECT ?, 'supergroup', titulo FROM chats WHERE chat_id=? "
+                        "ON CONFLICT(chat_id) DO UPDATE SET tipo='supergroup', "
+                        "titulo=excluded.titulo", (novo, antigo))
+                    conn.execute("DELETE FROM chats WHERE chat_id=?", (antigo,))
+                    if "casal" in tabelas:
+                        conn.execute(
+                            "INSERT OR IGNORE INTO casal "
+                            "(chat_id, dia, user_a, nome_a, user_b, nome_b) "
+                            "SELECT ?, dia, user_a, nome_a, user_b, nome_b "
+                            "FROM casal WHERE chat_id=?", (novo, antigo))
+                        conn.execute("DELETE FROM casal WHERE chat_id=?", (antigo,))
+                    if "chatbot_config" in tabelas:
+                        conn.execute(
+                            "INSERT OR IGNORE INTO chatbot_config (chat_id, ativo) "
+                            "SELECT ?, ativo FROM chatbot_config WHERE chat_id=?",
+                            (novo, antigo))
+                        conn.execute(
+                            "DELETE FROM chatbot_config WHERE chat_id=?", (antigo,))
+            finally:
+                conn.close()
+            _chats_vistos.pop((DB_ROT, antigo), None)
+            _chats_vistos.pop((DB_ROT, novo), None)
+        return True
 
 
 async def migrar_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -379,17 +387,19 @@ async def migrar_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 def _apagar_casal(chat_id, dia):
-    if _restore_em_andamento():
-        return
-    try:
-        conn = _db()
+    with escrita_autorizada() as autorizado:
+        if not autorizado or _restore_busy:
+            logger.info("Escrita pulada durante o restore: apagar casal")
+            return
         try:
-            with conn:
-                conn.execute("DELETE FROM casal WHERE chat_id=? AND dia=?", (chat_id, dia))
-        finally:
-            conn.close()
-    except Exception:
-        pass
+            conn = _db()
+            try:
+                with conn:
+                    conn.execute("DELETE FROM casal WHERE chat_id=? AND dia=?", (chat_id, dia))
+            finally:
+                conn.close()
+        except Exception:
+            pass
 
 
 def _fmt_top(titulo, rows):
@@ -1173,41 +1183,45 @@ async def cmd_atualizar(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 def _reivindicar_slot(tipo, dia, slot):
-    if _restore_em_andamento():
-        return None
-    try:
-        conn = sqlite3.connect(DB_ROT, timeout=_DB_TIMEOUT_SECONDS)
+    with escrita_autorizada() as autorizado:
+        if not autorizado or _restore_busy:
+            logger.info("Escrita pulada durante o restore: reivindicar slot de rotina")
+            return None
         try:
-            conn.execute(f"PRAGMA busy_timeout = {int(_DB_TIMEOUT_SECONDS * 1000)}")
-            conn.execute(
-                "CREATE TABLE IF NOT EXISTS envios "
-                "(tipo TEXT, dia TEXT, slot TEXT, PRIMARY KEY (tipo, dia, slot))")
-            cur = conn.execute(
-                "INSERT OR IGNORE INTO envios (tipo, dia, slot) VALUES (?, ?, ?)",
-                (tipo, dia, slot))
-            conn.execute("DELETE FROM envios WHERE dia < date(?, '-7 days')", (dia,))
-            conn.commit()
-            return cur.rowcount == 1
-        finally:
-            conn.close()
-    except sqlite3.Error:
-        logger.warning("Não foi possível reivindicar slot de rotina", exc_info=True)
-        return None
+            conn = sqlite3.connect(DB_ROT, timeout=_DB_TIMEOUT_SECONDS)
+            try:
+                conn.execute(f"PRAGMA busy_timeout = {int(_DB_TIMEOUT_SECONDS * 1000)}")
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS envios "
+                    "(tipo TEXT, dia TEXT, slot TEXT, PRIMARY KEY (tipo, dia, slot))")
+                cur = conn.execute(
+                    "INSERT OR IGNORE INTO envios (tipo, dia, slot) VALUES (?, ?, ?)",
+                    (tipo, dia, slot))
+                conn.execute("DELETE FROM envios WHERE dia < date(?, '-7 days')", (dia,))
+                conn.commit()
+                return cur.rowcount == 1
+            finally:
+                conn.close()
+        except sqlite3.Error:
+            logger.warning("Não foi possível reivindicar slot de rotina", exc_info=True)
+            return None
 
 
 def _liberar_slot(tipo, dia, slot):
-    if _restore_em_andamento():
-        return
-    try:
-        conn = sqlite3.connect(DB_ROT, timeout=_DB_TIMEOUT_SECONDS)
+    with escrita_autorizada() as autorizado:
+        if not autorizado or _restore_busy:
+            logger.info("Escrita pulada durante o restore: liberar slot de rotina")
+            return
         try:
-            conn.execute(f"PRAGMA busy_timeout = {int(_DB_TIMEOUT_SECONDS * 1000)}")
-            conn.execute("DELETE FROM envios WHERE tipo=? AND dia=? AND slot=?", (tipo, dia, slot))
-            conn.commit()
-        finally:
-            conn.close()
-    except sqlite3.Error:
-        logger.warning("Não foi possível liberar slot de rotina", exc_info=True)
+            conn = sqlite3.connect(DB_ROT, timeout=_DB_TIMEOUT_SECONDS)
+            try:
+                conn.execute(f"PRAGMA busy_timeout = {int(_DB_TIMEOUT_SECONDS * 1000)}")
+                conn.execute("DELETE FROM envios WHERE tipo=? AND dia=? AND slot=?", (tipo, dia, slot))
+                conn.commit()
+            finally:
+                conn.close()
+        except sqlite3.Error:
+            logger.warning("Não foi possível liberar slot de rotina", exc_info=True)
 
 
 _JANELA_RECUPERACAO_MIN = 120

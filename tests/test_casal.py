@@ -6,6 +6,7 @@ import unittest
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock
 
+import utils
 from misc import casal
 
 
@@ -112,6 +113,25 @@ class ObterCasalTests(unittest.TestCase):
         try:
             rows = conn.execute("SELECT COUNT(*) FROM casal WHERE chat_id=? AND dia=?",
                                 (-100, "2026-11-05")).fetchone()[0]
+        finally:
+            conn.close()
+        self.assertEqual(rows, 1)
+
+    def test_durante_restore_nao_grava_e_fora_dele_grava(self):
+        import random
+        self.addCleanup(utils.marcar_restore, False)
+        utils.marcar_restore(True)
+        self.assertIsNone(casal.obter_casal(
+            -100, "2026-11-04", rng=random.Random(1), db_path=self.db))
+        utils.marcar_restore(False)
+        par = casal.obter_casal(-100, "2026-11-04",
+                                rng=random.Random(1), db_path=self.db)
+        self.assertEqual(len(par), 2)
+        conn = sqlite3.connect(self.db)
+        try:
+            rows = conn.execute(
+                "SELECT COUNT(*) FROM casal WHERE chat_id=? AND dia=?",
+                (-100, "2026-11-04")).fetchone()[0]
         finally:
             conn.close()
         self.assertEqual(rows, 1)

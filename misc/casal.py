@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import random
 import sqlite3
 import time
@@ -6,8 +7,11 @@ from pathlib import Path
 
 from telegram import MessageEntity, User
 
+from utils import escrita_autorizada
+
 BASE = Path(__file__).resolve().parent.parent
 DB = BASE / "rotina.db"
+logger = logging.getLogger(__name__)
 LOTE_VERIFICACAO = 50
 
 
@@ -65,6 +69,14 @@ def _dia_hoje():
 
 
 def obter_casal(chat_id, dia=None, rng=None, db_path=None, falantes=None):
+    with escrita_autorizada() as autorizado:
+        if not autorizado:
+            logger.info("Casal não gravado durante o restore")
+            return None
+        return _obter_casal(chat_id, dia, rng, db_path, falantes)
+
+
+def _obter_casal(chat_id, dia=None, rng=None, db_path=None, falantes=None):
     dia = dia or _dia_hoje()
     conn = sqlite3.connect(str(db_path or DB), timeout=15)
     try:

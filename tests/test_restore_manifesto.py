@@ -164,6 +164,96 @@ class BloqueioRestoreTests(unittest.TestCase):
             utils.marcar_restore(False)
 
 
+class RotinaDuranteRestoreTests(unittest.TestCase):
+    def test_restore_aguarda_escritores_e_nao_reusa_conexao_antiga(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = os.path.join(tmp, "rotina.db")
+            dentro = threading.Event()
+            liberar = threading.Event()
+            ordem = []
+            self.addCleanup(liberar.set)
+            self.addCleanup(utils.marcar_restore, False)
+            self.addCleanup(rotina._fechar_write_conn)
+            db_real = rotina._db
+            chamadas = []
+
+            def db_controlado(*args, **kwargs):
+                chamadas.append(1)
+                if len(chamadas) == 1:
+                    dentro.set()
+                    if not liberar.wait(timeout=10):
+                        raise AssertionError("escritor não foi liberado")
+                return db_real(*args, **kwargs)
+
+            def escritor1():
+                rotina._registrar_msg(-1, "group", "G", 1, "Nome",
+                                      "2026-12-16")
+                ordem.append(("registrar", utils.restore_ativo()))
+
+            def escritor2():
+                rotina._esquecer_chat(-1)
+                ordem.append(("esquecer", utils.restore_ativo()))
+
+            def ativar_restore():
+                utils.marcar_restore(True)
+                ordem.append(("restore_ativado", utils.restore_ativo()))
+
+            with mock.patch.object(rotina, "DB_ROT", db), \
+                    mock.patch.object(rotina, "_db",
+                                      side_effect=db_controlado):
+                t1 = threading.Thread(target=escritor1)
+                t1.start()
+                self.assertTrue(dentro.wait(timeout=10))
+                t2 = threading.Thread(target=escritor2)
+                t2.start()
+                limite = time.monotonic() + 10
+                while time.monotonic() < limite:
+                    with utils._restore_cond:
+                        if utils._restore_leitores >= 2:
+                            break
+                    time.sleep(0.005)
+                else:
+                    self.fail("segundo escritor não entrou no gate")
+                t3 = threading.Thread(target=ativar_restore)
+                t3.start()
+                self.assertTrue(_esperar_ativacao_pendente())
+                self.assertEqual(ordem, [])
+                liberar.set()
+                for t in (t1, t2, t3):
+                    t.join(timeout=10)
+                    self.assertFalse(t.is_alive())
+                self.assertEqual(ordem, [("registrar", False),
+                                         ("esquecer", False),
+                                         ("restore_ativado", True)])
+                conexao_antiga = rotina._write_conn
+                self.assertIsNotNone(conexao_antiga)
+                rotina._registrar_msg(-2, "group", "H", 2, "Outro",
+                                      "2026-12-16")
+                self.assertIsNone(rotina._reivindicar_slot(
+                    "dia", "2026-12-16", "12:00"))
+                rotina._fechar_write_conn()
+                self.assertIsNone(rotina._write_conn)
+                utils.marcar_restore(False)
+                rotina._registrar_msg(-2, "group", "H", 2, "Outro",
+                                      "2026-12-16")
+                self.assertIsNotNone(rotina._write_conn)
+                self.assertIsNot(rotina._write_conn, conexao_antiga)
+            conn = sqlite3.connect(db)
+            try:
+                self.assertEqual(
+                    conn.execute("PRAGMA integrity_check").fetchone()[0],
+                    "ok")
+                self.assertEqual(conn.execute(
+                    "SELECT chat_id, qtd FROM msgs ORDER BY chat_id"
+                ).fetchall(), [(-2, 1), (-1, 1)])
+                self.assertEqual(conn.execute(
+                    "SELECT chat_id FROM chats").fetchall(), [(-2,)])
+                self.assertEqual(conn.execute(
+                    "SELECT COUNT(*) FROM envios").fetchone()[0], 0)
+            finally:
+                conn.close()
+
+
 def _esperar_ativacao_pendente():
     limite = time.monotonic() + 10
     while time.monotonic() < limite:

@@ -6,6 +6,7 @@ import unittest
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, patch
 
+import utils
 from misc import chatbot
 
 
@@ -17,6 +18,15 @@ class ConfigTests(unittest.TestCase):
 
     def test_padrao_e_desligado(self):
         self.assertFalse(chatbot.chatbot_ativo(-100, self.db))
+
+    def test_durante_restore_nao_grava_e_fora_dele_grava(self):
+        self.addCleanup(utils.marcar_restore, False)
+        utils.marcar_restore(True)
+        chatbot._definir_ativo(-100, True, self.db)
+        utils.marcar_restore(False)
+        self.assertFalse(chatbot.chatbot_ativo(-100, self.db))
+        chatbot._definir_ativo(-100, True, self.db)
+        self.assertTrue(chatbot.chatbot_ativo(-100, self.db))
 
     def test_liga_e_desliga(self):
         chatbot._definir_ativo(-100, True, self.db)
