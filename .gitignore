@@ -1,0 +1,31 @@
+# Segredos e sessão
+.env
+.env.*
+!.env.example
+!oracle/env.example
+*.key
+*.pem
+cookies.txt
+.restart.json
+*.bak.*
+
+# Banco local
+*.db
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Downloads
+/downloads/
+
+# Diagnósticos locais
+/logs/
+
+*.db-shm
+*.db-wal
+.ruff_cache/
+.last_clean
+proxy/

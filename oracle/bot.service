@@ -1,0 +1,30 @@
+[Unit]
+Description=MonkeyDhBot (Telegram)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/home/ubuntu/bot
+ExecStartPre=/usr/bin/install -d -m 700 /dev/shm/bot-tmp
+ExecStart=/home/ubuntu/bot/.venv/bin/python /home/ubuntu/bot/main.py
+# install.sh substitui User/WorkingDirectory/ExecStart pelos reais
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PYTHONOPTIMIZE=1
+Environment=BOT_TMPDIR=/dev/shm/bot-tmp
+Environment=TMPDIR=/dev/shm/bot-tmp
+Restart=always
+UMask=0077
+NoNewPrivileges=true
+TimeoutStopSec=30
+MemoryMax=18G
+RestartSec=5
+LimitNOFILE=65536
+TasksMax=1024
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

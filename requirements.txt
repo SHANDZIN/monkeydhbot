@@ -1,0 +1,10 @@
+python-telegram-bot==22.8
+yt-dlp[default]
+curl-cffi==0.16.3
+httpx==0.28.1
+python-dotenv==1.2.3
+pillow==12.3.0
+beautifulsoup4==4.15.0
+faster-whisper==1.2.1
+av==18.1.0; python_version >= "3.11" and python_version < "3.14"
+av>=11,<19; python_version < "3.11" or python_version >= "3.14"

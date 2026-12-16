@@ -1,0 +1,157 @@
+pizza
+hambúrguer
+lasanha
+feijoada
+brigadeiro
+bolo
+sorvete
+chocolate
+pipoca
+pastel
+coxinha
+tapioca
+açaí
+sushi
+macarrão
+arroz
+feijão
+salada
+sopa
+sanduíche
+cachorro-quente
+milkshake
+pudim
+torta
+empada
+quiche
+strogonoff
+churrasco
+picanha
+farofa
+mandioca
+cuscuz
+pamonha
+canjica
+rapadura
+paçoca
+cocada
+acarajé
+vatapá
+moqueca
+bobó
+escondidinho
+empadão
+quibe
+esfiha
+tabule
+homus
+falafel
+shawarma
+yakisoba
+temaki
+hot roll
+guioza
+rolinho primavera
+pad thai
+curry
+tacos
+burrito
+nachos
+quesadilla
+chili
+hamburgueria
+batata frita
+onion rings
+nuggets
+frango frito
+costelinha
+rabada
+dobradinha
+sarapatel
+buchada
+mocotó
+caldo verde
+canja
+minestrone
+creme de milho
+purê
+nhoque
+ravioli
+canelone
+panqueca
+waffle
+crepe
+tapiovo
+pão de queijo
+broa
+sonho
+rosquinha
+churros
+alfajor
+bem-casado
+casadinho
+olho-de-sogra
+quindim
+manjar
+curau
+mungunzá
+arroz-doce
+maria-mole
+suspiro
+pavê
+tiramisu
+cheesecake
+brownie
+cookie
+cupcake
+donut
+croissant
+folhado
+pastel de nata
+quindim
+ambrosia
+doce de leite
+goiabada
+marmelada
+bananada
+cocada queimada
+queijadinha
+bombocado
+pé-de-moleque
+maçã do amor
+algodão-doce
+picolé
+milkshake
+vitamina
+caldo de cana
+água de coco
+caipirinha
+quentão
+vinho quente
+chocolate quente
+café
+capuccino
+espresso
+chimarrão
+tereré
+mate
+guaraná
+refrigerante
+suco
+limonada
+laranjada
+maracujá
+cajuína
+açaí na tigela
+crepioca
+tapioca
+beiju
+cuscuz paulista
+tutu de feijão
+virado
+tropeiro
+baião de dois
+arroz carreteiro
+galinhada
+vaca atolada
+feijão tropeiro
