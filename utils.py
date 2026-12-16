@@ -4,6 +4,8 @@ import re
 import time
 import logging
 import asyncio
+import threading
+from contextlib import contextmanager
 from telegram import Update
 from telegram.ext import ContextTypes
 
@@ -26,18 +28,13 @@ logger = logging.getLogger(__name__)
 RESTORE_MAX_SEGUNDOS = 1800
 _restore_ativo = False
 _restore_desde = 0.0
+_restore_cond = threading.Condition()
+_restore_leitores = 0
+_restore_escritor_ativo = False
+_restore_escritores_esperando = 0
 
 
-def marcar_restore(ativo):
-    global _restore_ativo, _restore_desde
-    if ativo and not _restore_ativo:
-        _restore_desde = time.monotonic()
-    _restore_ativo = bool(ativo)
-    if not ativo:
-        _restore_desde = 0.0
-
-
-def restore_ativo():
+def _restore_expirado():
     global _restore_ativo, _restore_desde
     if _restore_ativo and _restore_desde and \
             time.monotonic() - _restore_desde > RESTORE_MAX_SEGUNDOS:
@@ -46,6 +43,51 @@ def restore_ativo():
         _restore_ativo = False
         _restore_desde = 0.0
     return _restore_ativo
+
+
+def marcar_restore(ativo):
+    global _restore_ativo, _restore_desde
+    global _restore_escritor_ativo, _restore_escritores_esperando
+    with _restore_cond:
+        _restore_escritores_esperando += 1
+        try:
+            while _restore_leitores > 0 or _restore_escritor_ativo:
+                _restore_cond.wait()
+        finally:
+            _restore_escritores_esperando -= 1
+        _restore_escritor_ativo = True
+        try:
+            _restore_expirado()
+            if ativo and not _restore_ativo:
+                _restore_desde = time.monotonic()
+            _restore_ativo = bool(ativo)
+            if not ativo:
+                _restore_desde = 0.0
+        finally:
+            _restore_escritor_ativo = False
+            _restore_cond.notify_all()
+
+
+@contextmanager
+def escrita_autorizada():
+    global _restore_leitores
+    with _restore_cond:
+        while _restore_escritor_ativo or _restore_escritores_esperando > 0:
+            _restore_cond.wait()
+        _restore_leitores += 1
+        autorizado = not _restore_expirado()
+    try:
+        yield autorizado
+    finally:
+        with _restore_cond:
+            _restore_leitores -= 1
+            if _restore_leitores == 0:
+                _restore_cond.notify_all()
+
+
+def restore_ativo():
+    with _restore_cond:
+        return _restore_expirado()
 
 
 _owner_invalid_warned = set()

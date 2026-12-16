@@ -14,7 +14,7 @@ import httpx
 import yt_dlp
 from settings import telegram_api_config
 from telegram.error import BadRequest, Forbidden, NetworkError
-from utils import restore_ativo
+from utils import escrita_autorizada
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(BASE, "media_cache.db")
@@ -180,16 +180,17 @@ def _cache_key(url, kind, resolution=None):
 
 
 def set_cached(url, file_id, kind="video", resolution=None, *, title=None):
-    if restore_ativo():
-        logger.info("Cache de mídia não gravado durante o restore")
-        return
-    entradas = [(_cache_key(url, 'social_title'), _cache_key(url, kind, resolution))]
-    post = _post_key(url)
-    if post and post != url:
-        entradas.append((_cache_key(post, 'social_title'),
-                         _cache_key(post, kind, resolution)))
-    with _CACHE_WRITE_LOCK:
-        _set_cached_locked(entradas, file_id, kind, title)
+    with escrita_autorizada() as autorizado:
+        if not autorizado:
+            logger.info("Cache de mídia não gravado durante o restore")
+            return
+        entradas = [(_cache_key(url, 'social_title'), _cache_key(url, kind, resolution))]
+        post = _post_key(url)
+        if post and post != url:
+            entradas.append((_cache_key(post, 'social_title'),
+                             _cache_key(post, kind, resolution)))
+        with _CACHE_WRITE_LOCK:
+            _set_cached_locked(entradas, file_id, kind, title)
 
 
 def _set_cached_locked(entradas, file_id, kind, title):

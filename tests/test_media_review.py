@@ -1,14 +1,17 @@
 import asyncio
 import socket
 import tempfile
+import threading
 import time
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 
+import utils
 from media import autodl, downloader as dl, fastpath, kang, youtube
 
 
@@ -436,13 +439,91 @@ class CacheDuranteRestoreTests(unittest.TestCase):
         self.addCleanup(fastpath._schema_ready.clear)
 
     def test_set_cached_durante_restore_nao_grava(self):
-        with patch.object(fastpath, "restore_ativo", return_value=True):
-            fastpath.set_cached("https://example.com/v", "FID", "video")
+        utils.marcar_restore(True)
+        self.addCleanup(utils.marcar_restore, False)
+        fastpath.set_cached("https://example.com/v", "FID", "video")
         self.assertIsNone(
             fastpath.get_cached_kind("https://example.com/v", "video"))
 
     def test_set_cached_fora_de_restore_grava(self):
-        with patch.object(fastpath, "restore_ativo", return_value=False):
-            fastpath.set_cached("https://example.com/v", "FID", "video")
+        fastpath.set_cached("https://example.com/v", "FID", "video")
         self.assertEqual(
             fastpath.get_cached_kind("https://example.com/v", "video"), "FID")
+
+    def test_restore_aguarda_escritor_que_aguardava_lock(self):
+        ordem = []
+        trava = threading.Lock()
+        escritor1_dentro = threading.Event()
+        liberar_escritor1 = threading.Event()
+        escritor2_autorizado = threading.Event()
+        restore_concluido = threading.Event()
+        original_locked = fastpath._set_cached_locked
+        original_gate = fastpath.escrita_autorizada
+        chamadas_gate = []
+
+        @contextmanager
+        def gate_sinalizado():
+            with original_gate() as autorizado:
+                with trava:
+                    chamadas_gate.append(autorizado)
+                    if len(chamadas_gate) == 2:
+                        escritor2_autorizado.set()
+                yield autorizado
+
+        def locked_controlado(entradas, file_id, kind, title):
+            if file_id == "FID1":
+                with trava:
+                    ordem.append("escritor1_inicio")
+                escritor1_dentro.set()
+                if not liberar_escritor1.wait(timeout=10):
+                    raise AssertionError("escritor1 não foi liberado")
+                original_locked(entradas, file_id, kind, title)
+                with trava:
+                    ordem.append("escritor1_fim")
+                return
+            with trava:
+                ordem.append(("escritor2_gravou", utils.restore_ativo()))
+            original_locked(entradas, file_id, kind, title)
+
+        def ativar_restore():
+            utils.marcar_restore(True)
+            with trava:
+                ordem.append("restore_ativado")
+            restore_concluido.set()
+
+        threads = [
+            threading.Thread(
+                target=fastpath.set_cached,
+                args=("https://example.com/1", "FID1", "video")),
+            threading.Thread(
+                target=fastpath.set_cached,
+                args=("https://example.com/2", "FID2", "video")),
+            threading.Thread(target=ativar_restore),
+        ]
+        self.addCleanup(utils.marcar_restore, False)
+        with patch.object(fastpath, "escrita_autorizada", gate_sinalizado), \
+                patch.object(fastpath, "_set_cached_locked", locked_controlado):
+            threads[0].start()
+            self.assertTrue(escritor1_dentro.wait(timeout=10))
+            threads[1].start()
+            self.assertTrue(escritor2_autorizado.wait(timeout=10))
+            threads[2].start()
+            self.assertFalse(restore_concluido.wait(timeout=0.3))
+            liberar_escritor1.set()
+            for thread in threads:
+                thread.join(timeout=10)
+                self.assertFalse(thread.is_alive())
+        self.assertTrue(utils.restore_ativo())
+        self.assertEqual(ordem, [
+            "escritor1_inicio",
+            "escritor1_fim",
+            ("escritor2_gravou", False),
+            "restore_ativado",
+        ])
+        self.assertEqual(
+            fastpath.get_cached_kind("https://example.com/1", "video"), "FID1")
+        self.assertEqual(
+            fastpath.get_cached_kind("https://example.com/2", "video"), "FID2")
+        fastpath.set_cached("https://example.com/3", "FID3", "video")
+        self.assertIsNone(
+            fastpath.get_cached_kind("https://example.com/3", "video"))
