@@ -30,7 +30,7 @@ reverter() {
     fi
   fi
 }
-git pull --ff-only
+git pull --ff-only origin master
 if ! timeout 120 .venv/bin/python -m compileall -q \
      -x '(^|[/\\])(tests|__pycache__|\.venv|venv)([/\\]|$)' .; then
   echo "ERRO: o código novo não compila; não reiniciei o serviço." >&2

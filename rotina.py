@@ -1004,7 +1004,7 @@ async def cmd_atualizar(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if "BatchMode" not in ssh_cmd:
                 ssh_cmd += " -o BatchMode=yes -o ConnectTimeout=15"
             code, log = await _run_command(
-                ["git", "pull", "--ff-only"], timeout=120,
+                ["git", "pull", "--ff-only", "origin", "master"], timeout=120,
                 env_extra={"GIT_TERMINAL_PROMPT": "0", "GIT_SSH_COMMAND": ssh_cmd})
         except asyncio.TimeoutError:
             await status.edit_text("❌ `git pull` travou (120s).")

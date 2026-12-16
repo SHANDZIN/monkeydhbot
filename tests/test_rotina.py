@@ -109,6 +109,7 @@ class TestAtualizarSnapshotDeps(unittest.IsolatedAsyncioTestCase):
                 patch.object(rotina, "_run_command", side_effect=run), \
                 patch.object(rotina, "versao_bot", return_value="1.0.0"):
             await rotina.cmd_atualizar(update, NS())
+        self.assertIn(["git", "pull", "--ff-only", "origin", "master"], comandos)
         self.assertIn(["git", "reset", "--hard", "abc1234"], comandos)
         self.assertEqual(conteudo_snapshot, ["pacote==1.0\noutro==2.0\n"])
         final = status.edit_text.call_args_list[-1].args[0]

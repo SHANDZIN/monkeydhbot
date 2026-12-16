@@ -87,6 +87,7 @@ exit 0
             resultado, chamadas = self._rodar(base, env)
             self.assertEqual(resultado.returncode, 0, resultado.stderr)
             self.assertIn("pip freeze", chamadas)
+            self.assertIn("git pull --ff-only origin master", chamadas)
             self.assertIn("sudo systemctl restart bot", chamadas)
             self.assertNotIn("git reset", chamadas)
             self.assertNotIn("snapshot-reinstalado", chamadas)

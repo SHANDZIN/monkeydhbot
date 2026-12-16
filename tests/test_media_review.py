@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 
-from media import autodl, downloader as dl, kang, youtube
+from media import autodl, downloader as dl, fastpath, kang, youtube
 
 
 def _fake_socket(enderecos):
@@ -370,6 +370,30 @@ class OrcamentoTmpTests(unittest.IsolatedAsyncioTestCase):
         await orc.liberar(2048)
         self.assertEqual(await asyncio.wait_for(tarefa, 5), 2048)
 
+    async def test_falha_ao_consultar_espaco_nao_reserva(self):
+        orc = dl._OrcamentoTmp(teto_mb=8192, margem_mb=512, espera_max=0.05,
+                               livre_mb=lambda: None, poll=0.01)
+        with self.assertLogs(dl.logger, level="WARNING"):
+            self.assertIsNone(await orc.adquirir(2048))
+        self.assertEqual(orc.usado, 0)
+
+    async def test_espaco_volta_a_ser_consultavel_e_reserva(self):
+        livre = [None]
+        orc = dl._OrcamentoTmp(teto_mb=8192, margem_mb=512, espera_max=5,
+                               livre_mb=lambda: livre[0], poll=0.01)
+        tarefa = asyncio.create_task(orc.adquirir(2048))
+        await asyncio.sleep(0.05)
+        self.assertFalse(tarefa.done())
+        livre[0] = 10000
+        self.assertEqual(await asyncio.wait_for(tarefa, 5), 2048)
+
+    async def test_reserva_maior_que_teto_e_recusada(self):
+        orc = dl._OrcamentoTmp(teto_mb=1024, margem_mb=0, espera_max=5,
+                               livre_mb=lambda: 100000, poll=0.01)
+        with self.assertLogs(dl.logger, level="WARNING"):
+            self.assertIsNone(await orc.adquirir(2048))
+        self.assertEqual(orc.usado, 0)
+
     def test_reserva_audio_reflete_teto_real(self):
         with patch.object(dl, "MAX_UPLOAD_MB", 1900):
             self.assertGreaterEqual(dl._reserva_mb("audio"), 1900)
@@ -398,3 +422,27 @@ class OrcamentoTmpTests(unittest.IsolatedAsyncioTestCase):
         orc.liberar.assert_not_awaited()
         parar.assert_called_once()
         self.assertIn("espaço temporário", editar.await_args.args[1])
+
+
+class CacheDuranteRestoreTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        patcher = patch.object(fastpath, "DB_PATH",
+                               str(Path(self.tmp.name) / "media_cache.db"))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        fastpath._schema_ready.clear()
+        self.addCleanup(fastpath._schema_ready.clear)
+
+    def test_set_cached_durante_restore_nao_grava(self):
+        with patch.object(fastpath, "restore_ativo", return_value=True):
+            fastpath.set_cached("https://example.com/v", "FID", "video")
+        self.assertIsNone(
+            fastpath.get_cached_kind("https://example.com/v", "video"))
+
+    def test_set_cached_fora_de_restore_grava(self):
+        with patch.object(fastpath, "restore_ativo", return_value=False):
+            fastpath.set_cached("https://example.com/v", "FID", "video")
+        self.assertEqual(
+            fastpath.get_cached_kind("https://example.com/v", "video"), "FID")

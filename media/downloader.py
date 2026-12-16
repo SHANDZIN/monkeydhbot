@@ -99,14 +99,18 @@ class _OrcamentoTmp:
         self.poll = poll
 
     async def adquirir(self, mb):
-        mb = min(mb, self.teto_mb)
+        if mb > self.teto_mb:
+            logger.warning(
+                "Reserva temporária de %sMB maior que o orçamento "
+                "configurado de %sMB; download recusado", mb, self.teto_mb)
+            return None
         limite = time.monotonic() + self.espera_max
         async with self.cond:
             while True:
                 livre = self.livre_mb()
                 if self.usado + mb <= self.teto_mb and (
-                        livre is None
-                        or livre >= self.margem_mb + self.usado + mb):
+                        livre is not None
+                        and livre >= self.margem_mb + self.usado + mb):
                     self.usado += mb
                     return mb
                 restante = limite - time.monotonic()
