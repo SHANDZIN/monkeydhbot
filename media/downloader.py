@@ -2708,7 +2708,7 @@ async def _process_download(update, context, url, status_msg, mode, resolution,
         pode_cookies = pode_usar_cookies(url)
         _cookie_path = find_cookies()
         if mode == 'audio':
-            logger.info(f"📦 áudio direto (fase única) | url={url}")
+            logger.info(f"📦 áudio direto (fase única) | site={platform(url)}")
         else:
 
             info, usar_cookies, last_err = await _extract_with_retries(
@@ -2723,7 +2723,7 @@ async def _process_download(update, context, url, status_msg, mode, resolution,
                 await _fail(last_err)
                 return
             if not await info_urls_publicas(info):
-                logger.warning("URL final interna recusada | url=%s", url)
+                logger.warning("URL final interna recusada | site=%s", platform(url))
                 await edit_status(status_msg, "❌ Link interno ou inválido não é aceito.")
                 stop_action()
                 return
@@ -2766,7 +2766,7 @@ async def _process_download(update, context, url, status_msg, mode, resolution,
                 _n_aud = sum(1 for f in _fmts
                              if (f.get('vcodec') or 'none') == 'none'
                              and (f.get('acodec') or 'none') != 'none')
-                logger.info(f"🔎 formatos: {len(_fmts)} total, {_n_url} com URL, {_n_aud} faixas áudio | url={url}")
+                logger.info(f"🔎 formatos: {len(_fmts)} total, {_n_url} com URL, {_n_aud} faixas áudio | site={platform(url)}")
             except Exception:
                 pass
             spec, desc, est_mb = _pick_format(info, cap_h, can_merge)
@@ -2774,7 +2774,7 @@ async def _process_download(update, context, url, status_msg, mode, resolution,
                 dur0 = float(info.get('duration') or 0)
             except (ValueError, TypeError):
                 dur0 = 0
-            logger.info(f"📦 formato escolhido: {desc} ~{est_mb:.1f}MB p/ modo={mode} | url={url}")
+            logger.info(f"📦 formato escolhido: {desc} ~{est_mb:.1f}MB p/ modo={mode} | site={platform(url)}")
 
 
             if est_mb > MAX_UPLOAD_MB and not _fits_budget(est_mb, dur0, mode):

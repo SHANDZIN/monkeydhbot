@@ -1303,3 +1303,24 @@ class EscritoresDuranteRestoreTests(unittest.TestCase):
         self.assertTrue(restore_ativo())
         marcar_restore(False)
         self.assertEqual(len(gsm._load_devices()), 1)
+
+
+class GuardaSchemaTests(unittest.TestCase):
+    def test_segunda_abertura_sem_ddl(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, 'gsm.db')
+            with patch.object(gsm, 'GSM_DB', path):
+                gsm._db().close()
+                comandos = []
+                real_connect = gsm.sqlite3.connect
+
+                def connect(*args, **kwargs):
+                    conn = real_connect(*args, **kwargs)
+                    conn.set_trace_callback(comandos.append)
+                    return conn
+
+                with patch.object(gsm.sqlite3, 'connect', side_effect=connect):
+                    gsm._db().close()
+                ddl = [c for c in comandos
+                       if c.lstrip().upper().startswith(('CREATE', 'ALTER'))]
+                self.assertEqual(ddl, [])

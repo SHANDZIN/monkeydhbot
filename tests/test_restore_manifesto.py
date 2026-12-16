@@ -488,3 +488,38 @@ class BloqueioRestoreAsyncTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class VacuumCondicionalTests(unittest.TestCase):
+    def _banco(self, tmp, linhas):
+        import sqlite3
+        path = os.path.join(tmp, 'banco.db')
+        conn = sqlite3.connect(path)
+        conn.execute("CREATE TABLE t (v TEXT)")
+        conn.executemany("INSERT INTO t VALUES (?)",
+                         [('x' * 1000,) for _ in range(linhas)])
+        conn.commit()
+        conn.close()
+        return path
+
+    def test_vacuum_pulado_com_freelist_baixo(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._banco(tmp, 10)
+            self.assertEqual(rotina._vacuum(path), -2)
+
+    def test_vacuum_executado_com_freelist_alto(self):
+        import sqlite3
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._banco(tmp, 500)
+            conn = sqlite3.connect(path)
+            conn.execute("DELETE FROM t")
+            conn.commit()
+            livres = conn.execute("PRAGMA freelist_count").fetchone()[0]
+            conn.close()
+            self.assertGreaterEqual(livres, 64)
+            tamanho = rotina._vacuum(path)
+            self.assertGreaterEqual(tamanho, 0)
+            conn = sqlite3.connect(path)
+            self.assertEqual(
+                conn.execute("PRAGMA freelist_count").fetchone()[0], 0)
+            conn.close()

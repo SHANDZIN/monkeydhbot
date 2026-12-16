@@ -325,6 +325,16 @@ class SearchLimitAndCacheTests(unittest.IsolatedAsyncioTestCase):
         user_data['search_nova'] = {'ts': time.time()}
         self.assertEqual(len(user_data), 20)
 
+    def test_search_gen_tem_teto_sem_travar_busca_ativa(self):
+        youtube._search_gen.clear()
+        self.addCleanup(youtube._search_gen.clear)
+        youtube._search_gen.update({i: 1 for i in range(500)})
+        youtube._searching.add(7)
+        self.assertIsNone(youtube._reservar_busca(9999))
+        self.assertLessEqual(len(youtube._search_gen), 500)
+        self.assertEqual(youtube._search_gen[7], 1)
+        self.assertEqual(youtube._search_gen[9999], 1)
+
     async def test_blocked_attempt_does_not_push_cooldown(self):
         youtube._ultima_busca[7] = time.time() - 4
         antes = youtube._ultima_busca[7]

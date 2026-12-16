@@ -419,6 +419,10 @@ def _vacuum(path):
         if os.path.exists(path):
             conn = sqlite3.connect(path, timeout=15)
             try:
+                paginas = conn.execute("PRAGMA page_count").fetchone()[0]
+                livres = conn.execute("PRAGMA freelist_count").fetchone()[0]
+                if not paginas or livres < 64 or livres / paginas < 0.2:
+                    return -2
                 conn.execute("VACUUM")
                 conn.commit()
             finally:
@@ -830,6 +834,8 @@ async def limpeza_diaria():
                 sz = _vacuum(p)
             if sz >= 0:
                 res[os.path.basename(p)] = sz
+            elif sz == -2:
+                res[os.path.basename(p)] = "pulado"
 
         try:
             tmpd = (os.getenv("BOT_TMPDIR") or "/dev/shm/bot-tmp").strip()

@@ -648,3 +648,16 @@ class InstrumentacaoMidiaTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(capa, 0.05)
         legenda = sent.edit_caption.call_args.args[0]
         self.assertIn("⬆️ 0s", legenda)
+
+
+class LogSemUrlCompletaTests(unittest.TestCase):
+    def test_nenhum_logger_com_url_completa(self):
+        raiz = Path(__file__).resolve().parent.parent / "media"
+        ofensores = []
+        for nome in ("downloader.py", "youtube.py", "social.py",
+                     "autodl.py", "fastpath.py", "kang.py"):
+            for i, linha in enumerate(
+                    (raiz / nome).read_text(encoding="utf-8").splitlines(), 1):
+                if "logger." in linha and ("url={" in linha or "url=%" in linha):
+                    ofensores.append(f"{nome}:{i}")
+        self.assertEqual(ofensores, [])

@@ -372,29 +372,31 @@ def _public(device):
 
 
 def _db():
+    existia = os.path.exists(GSM_DB)
     conn = sqlite3.connect(GSM_DB, timeout=15)
     try:
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA busy_timeout=15000")
-        conn.execute("CREATE TABLE IF NOT EXISTS devices "
-                     "(id TEXT PRIMARY KEY, name TEXT, maker TEXT, aliases TEXT, image TEXT, "
-                     "in_seed INTEGER NOT NULL DEFAULT 0, "
-                     "seed_misses INTEGER NOT NULL DEFAULT 0)")
-        columns = {row[1] for row in conn.execute("PRAGMA table_info(devices)")}
-        if 'in_seed' not in columns:
-            conn.execute("ALTER TABLE devices ADD COLUMN "
-                         "in_seed INTEGER NOT NULL DEFAULT 0")
-        if 'seed_misses' not in columns:
-            conn.execute("ALTER TABLE devices ADD COLUMN "
-                         "seed_misses INTEGER NOT NULL DEFAULT 0")
-        conn.execute("CREATE TABLE IF NOT EXISTS specs "
-                     "(id TEXT PRIMARY KEY, payload TEXT, updated_at REAL, retry_at REAL)")
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_specs_updated_at "
-                     "ON specs(updated_at)")
-        conn.execute("CREATE TABLE IF NOT EXISTS catalog_state "
-                     "(key TEXT PRIMARY KEY, value TEXT)")
-        conn.commit()
-        _DB_SCHEMA.add(GSM_DB)
+        if not existia or GSM_DB not in _DB_SCHEMA:
+            conn.execute("CREATE TABLE IF NOT EXISTS devices "
+                         "(id TEXT PRIMARY KEY, name TEXT, maker TEXT, aliases TEXT, image TEXT, "
+                         "in_seed INTEGER NOT NULL DEFAULT 0, "
+                         "seed_misses INTEGER NOT NULL DEFAULT 0)")
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(devices)")}
+            if 'in_seed' not in columns:
+                conn.execute("ALTER TABLE devices ADD COLUMN "
+                             "in_seed INTEGER NOT NULL DEFAULT 0")
+            if 'seed_misses' not in columns:
+                conn.execute("ALTER TABLE devices ADD COLUMN "
+                             "seed_misses INTEGER NOT NULL DEFAULT 0")
+            conn.execute("CREATE TABLE IF NOT EXISTS specs "
+                         "(id TEXT PRIMARY KEY, payload TEXT, updated_at REAL, retry_at REAL)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_specs_updated_at "
+                         "ON specs(updated_at)")
+            conn.execute("CREATE TABLE IF NOT EXISTS catalog_state "
+                         "(key TEXT PRIMARY KEY, value TEXT)")
+            conn.commit()
+            _DB_SCHEMA.add(GSM_DB)
     except Exception:
         conn.close()
         raise

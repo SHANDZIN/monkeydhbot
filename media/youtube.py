@@ -86,6 +86,9 @@ def _reservar_busca(uid):
     if len(_ultima_busca) >= 500:
         _ultima_busca.clear()
     _ultima_busca[uid] = agora
+    if len(_search_gen) >= 500 and uid not in _search_gen:
+        for _uid in [u for u in _search_gen if u not in _searching]:
+            del _search_gen[_uid]
     _search_gen[uid] = _search_gen.get(uid, 0) + 1
     _busca_uid.set(uid)
     return None
