@@ -406,6 +406,12 @@ def _download_error_message(url, error):
         return ("❌ O YouTube não liberou nenhum formato para esse vídeo.\n"
                 "Pode ser bloqueio temporário ou cookies expirados. "
                 "O dono do bot pode atualizar os cookies do YouTube enviando cookies.txt no privado do bot.")
+    if "requested format is not available" in low:
+        label = {"tiktok": "O TikTok", "instagram": "O Instagram",
+                 "facebook": "O Facebook", "x": "O X"}.get(site, "A plataforma")
+        return (f"❌ {label} não liberou nenhum formato para esse vídeo.\n"
+                "Pode ser restrição temporária da plataforma. "
+                "Tente de novo em alguns minutos ou outro link.")
     if is_youtube_url(url) and _LOGIN_RE.search(low):
         return ("❌ O YouTube pediu confirmação de acesso.\n"
                 "O dono do bot pode atualizar os cookies do YouTube enviando cookies.txt no privado do bot.")

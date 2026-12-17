@@ -48,8 +48,10 @@ class DownloadErrorMessageTests(unittest.TestCase):
         self.assertIn("seguidores", msg)
 
     def test_other_site_format_error_stays_generic(self):
-        self.assertIsNone(dl._download_error_message(
-            "https://example.com/x", "Requested format is not available"))
+        msg = dl._download_error_message(
+            "https://example.com/x", "Requested format is not available")
+        self.assertIn("A plataforma não liberou", msg)
+        self.assertNotIn("cookies", msg)
 
     def test_ytdlp_internal_crash_has_specific_message(self):
         msg = dl._download_error_message(

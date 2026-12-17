@@ -1,5 +1,6 @@
 """Jogos inline do bot: forca, velha e damas."""
 import asyncio
+import functools
 import logging
 import re
 from datetime import timedelta
@@ -25,6 +26,36 @@ async def apagar_mensagem(query):
             if tentativa == 0:
                 await asyncio.sleep(0.2)
     return False
+
+
+async def aviso_flood(query, erro):
+    espera = getattr(erro, 'retry_after', None)
+    if isinstance(espera, timedelta):
+        espera = espera.total_seconds()
+    try:
+        segundos = max(1, int(float(espera)))
+    except (TypeError, ValueError):
+        segundos = None
+    texto = (f"⏳ Telegram pediu uma pausa de {segundos}s. Tente de novo."
+             if segundos else "⏳ Telegram pediu uma pausa. Tente de novo.")
+    logger.info("Flood do Telegram em jogo: pausa de %ss", segundos)
+    if query is None:
+        return
+    try:
+        await query.answer(texto, show_alert=True)
+    except Exception:
+        pass
+
+
+def proteger_flood(func):
+    @functools.wraps(func)
+    async def wrapper(update, context):
+        from telegram.error import RetryAfter
+        try:
+            return await func(update, context)
+        except RetryAfter as erro:
+            await aviso_flood(getattr(update, 'callback_query', None), erro)
+    return wrapper
 
 
 def nao_modificada(erro):

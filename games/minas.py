@@ -11,7 +11,7 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
 from games import persistencia
 from utils import escrita_autorizada
-from games import apagar_mensagem, editar_final, nao_modificada, safe_name as _safe
+from games import apagar_mensagem, editar_final, nao_modificada, proteger_flood, safe_name as _safe
 
 TAM = 5
 NMINAS = 5
@@ -625,6 +625,7 @@ async def _callback_minas_impl(update: Update, context: ContextTypes.DEFAULT_TYP
     await query.answer()
 
 
+@proteger_flood
 async def callback_minas(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     tok = None

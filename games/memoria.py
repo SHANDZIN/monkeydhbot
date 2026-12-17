@@ -14,7 +14,7 @@ from telegram.ext import ContextTypes
 from telegram.error import BadRequest, NetworkError, RetryAfter, TelegramError
 from games import persistencia
 from utils import escrita_autorizada
-from games import apagar_mensagem, nao_modificada, safe_name as _safe
+from games import apagar_mensagem, nao_modificada, proteger_flood, safe_name as _safe
 
 PARES = ['🍎', '🚗', '🐶', '⚽', '🌙', '⭐', '🎈', '🎮']
 TAM = 16
@@ -783,6 +783,7 @@ async def _callback_memoria_impl(update: Update, context: ContextTypes.DEFAULT_T
     await _responder(query)
 
 
+@proteger_flood
 async def callback_memoria(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     tok = None

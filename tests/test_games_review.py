@@ -472,5 +472,17 @@ class JogosRestoreGateTests(unittest.TestCase):
                 self.assertEqual(minas._top5(), [("Ana", 10)])
 
 
+class FloodJogosTests(unittest.IsolatedAsyncioTestCase):
+    async def test_retry_after_nao_propaga_e_avisa(self):
+        from telegram.error import RetryAfter
+        update, query = query_update("f_solo")
+        with patch.object(forca, "_callback_forca_impl",
+                          AsyncMock(side_effect=RetryAfter(9))):
+            await forca.callback_forca(update, NS())
+        query.answer.assert_awaited_once()
+        texto = query.answer.await_args.args[0]
+        self.assertIn("pausa de 9s", texto)
+
+
 if __name__ == "__main__":
     unittest.main()

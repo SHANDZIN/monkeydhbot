@@ -8,7 +8,7 @@ import threading
 import inspect
 from games.scores import register, leaderboard
 from games import persistencia
-from games import apagar_mensagem, editar_final, nao_modificada, safe_name as _safe
+from games import apagar_mensagem, editar_final, nao_modificada, proteger_flood, safe_name as _safe
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
 
@@ -989,6 +989,7 @@ async def _callback_damas_impl(update: Update, context: ContextTypes.DEFAULT_TYP
     await query.answer()
 
 
+@proteger_flood
 async def callback_damas(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     tok = None

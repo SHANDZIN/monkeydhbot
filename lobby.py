@@ -5,7 +5,7 @@ from telegram.ext import ContextTypes
 import logging
 import time
 
-from games import apagar_mensagem, persistencia
+from games import apagar_mensagem, persistencia, proteger_flood
 
 logger = logging.getLogger(__name__)
 
@@ -145,6 +145,7 @@ async def _callback_lobby_impl(update: Update, context: ContextTypes.DEFAULT_TYP
         pass
 
 
+@proteger_flood
 async def callback_lobby(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     if not query or not query.message:

@@ -9,7 +9,7 @@ import time
 import uuid
 from games.scores import register, leaderboard
 from utils import escrita_autorizada
-from games import editar_final, nao_modificada, persistencia, safe_name as _safe_nome
+from games import editar_final, nao_modificada, persistencia, proteger_flood, safe_name as _safe_nome
 import unicodedata
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
@@ -1252,6 +1252,7 @@ async def _callback_forca_impl(update: Update, context: ContextTypes.DEFAULT_TYP
 
 
 
+@proteger_flood
 async def callback_forca(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     if not query or not query.data or not query.message:

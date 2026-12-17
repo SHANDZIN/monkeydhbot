@@ -268,6 +268,16 @@ class DownloadRetryTests(unittest.IsolatedAsyncioTestCase):
         msg = dl._download_error_message("https://x.com/user/status/123", "Login required; use cookies")
         self.assertNotIn("YouTube", msg)
 
+    def test_formato_indisponivel_por_plataforma(self):
+        erro = "ERROR: [TikTok] 123: Requested format is not available"
+        msg = dl._download_error_message("https://www.tiktok.com/@a/video/123", erro)
+        self.assertIn("TikTok", msg)
+        self.assertNotIn("cookies", msg)
+        msg = dl._download_error_message(
+            "https://www.youtube.com/watch?v=abcdefghijk",
+            "Requested format is not available")
+        self.assertIn("cookies.txt", msg)
+
     async def test_instagram_never_receives_cookiefile_on_retry(self):
         extract = AsyncMock(side_effect=RuntimeError("extraction failed"))
         with patch.object(dl, "base_ydl_opts", side_effect=lambda extra=None, url=None: {
