@@ -106,9 +106,51 @@ def _livre_tmp_mb():
         return None
 
 
+_PREFIXO_TMP_DOWNLOAD = "bot-download-"
+_LIMITE_ENTRADAS_SCAN_TMP = 20000
+
+
+def _escrito_bot_mb():
+    total = 0
+    entradas = 0
+    pilha = []
+    with os.scandir(_tmp_dir()) as itens:
+        for item in itens:
+            entradas += 1
+            if entradas > _LIMITE_ENTRADAS_SCAN_TMP:
+                break
+            try:
+                if item.name.startswith(_PREFIXO_TMP_DOWNLOAD) and \
+                        item.is_dir(follow_symlinks=False):
+                    pilha.append(item.path)
+            except OSError:
+                continue
+    while pilha and entradas <= _LIMITE_ENTRADAS_SCAN_TMP:
+        try:
+            itens = os.scandir(pilha.pop())
+        except OSError:
+            continue
+        with itens:
+            for item in itens:
+                entradas += 1
+                if entradas > _LIMITE_ENTRADAS_SCAN_TMP:
+                    break
+                try:
+                    if item.is_dir(follow_symlinks=False):
+                        pilha.append(item.path)
+                    elif item.is_file(follow_symlinks=False):
+                        st = item.stat(follow_symlinks=False)
+                        blocos = getattr(st, "st_blocks", None)
+                        total += blocos * 512 if blocos is not None \
+                            else st.st_size
+                except OSError:
+                    continue
+    return total // (1024 * 1024)
+
+
 class _OrcamentoTmp:
     def __init__(self, teto_mb=None, margem_mb=None, espera_max=None,
-                 livre_mb=None, poll=1.0):
+                 livre_mb=None, poll=1.0, escrito_mb=None):
         self.usado = 0
         self.cond = asyncio.Condition()
         self.teto_mb = _TMP_BUDGET_MB if teto_mb is None else teto_mb
@@ -116,6 +158,7 @@ class _OrcamentoTmp:
         self.espera_max = (_TMP_ESPERA_MAX_SEGUNDOS
                            if espera_max is None else espera_max)
         self.livre_mb = _livre_tmp_mb if livre_mb is None else livre_mb
+        self.escrito_mb = _escrito_bot_mb if escrito_mb is None else escrito_mb
         self.poll = poll
 
     async def adquirir(self, mb):
@@ -130,9 +173,18 @@ class _OrcamentoTmp:
         async with self.cond:
             while True:
                 livre = self.livre_mb()
+                pendente = self.usado
+                if self.usado + mb <= self.teto_mb and livre is not None \
+                        and livre < self.margem_mb + pendente + mb \
+                        and self.usado > 0:
+                    try:
+                        escrito = self.escrito_mb()
+                    except Exception:
+                        escrito = 0
+                    pendente = max(0, self.usado - max(0, escrito or 0))
                 if self.usado + mb <= self.teto_mb and (
                         livre is not None
-                        and livre >= self.margem_mb + self.usado + mb):
+                        and livre >= self.margem_mb + pendente + mb):
                     self.usado += mb
                     _registrar_metrica("tmpfs_espera",
                                        time.monotonic() - inicio)
@@ -141,8 +193,8 @@ class _OrcamentoTmp:
                 if restante <= 0:
                     logger.warning(
                         "Sem espaço temporário: reserva de %sMB, usado %sMB, "
-                        "livre %sMB, margem %sMB", mb, self.usado, livre,
-                        self.margem_mb)
+                        "pendente %sMB, livre %sMB, margem %sMB", mb,
+                        self.usado, pendente, livre, self.margem_mb)
                     _registrar_metrica("tmpfs_espera",
                                        time.monotonic() - inicio)
                     return None

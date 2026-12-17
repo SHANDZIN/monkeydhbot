@@ -339,7 +339,8 @@ class RestoreWorkerTests(unittest.IsolatedAsyncioTestCase):
 class OrcamentoTmpTests(unittest.IsolatedAsyncioTestCase):
     async def test_espaco_livre_real_bloqueia_alem_do_orcamento(self):
         orc = dl._OrcamentoTmp(teto_mb=8192, margem_mb=512, espera_max=0.05,
-                               livre_mb=lambda: 3000, poll=0.01)
+                               livre_mb=lambda: 3000, poll=0.01,
+                               escrito_mb=lambda: 0)
         self.assertEqual(await orc.adquirir(2048), 2048)
         with self.assertLogs(dl.logger, level="WARNING"):
             self.assertIsNone(await orc.adquirir(2048))
@@ -353,6 +354,90 @@ class OrcamentoTmpTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(await orc.adquirir(2048))
         livre[0] = 2560
         self.assertEqual(await orc.adquirir(2048), 2048)
+
+    async def test_escrito_nao_conta_duas_vezes(self):
+        livre = [10000]
+        medicoes = []
+        orc = dl._OrcamentoTmp(
+            teto_mb=8192, margem_mb=512, espera_max=0.05,
+            livre_mb=lambda: livre[0], poll=0.01,
+            escrito_mb=lambda: medicoes.append(1) or 1800)
+        self.assertEqual(await orc.adquirir(2048), 2048)
+        self.assertEqual(medicoes, [])
+        livre[0] = 3000
+        self.assertEqual(await orc.adquirir(2048), 2048)
+        self.assertEqual(len(medicoes), 1)
+        self.assertEqual(orc.usado, 4096)
+
+    async def test_escrito_zero_mantem_conta_antiga(self):
+        livre = [10000]
+        orc = dl._OrcamentoTmp(teto_mb=8192, margem_mb=512, espera_max=0.05,
+                               livre_mb=lambda: livre[0], poll=0.01,
+                               escrito_mb=lambda: 0)
+        self.assertEqual(await orc.adquirir(2048), 2048)
+        livre[0] = 3000
+        with self.assertLogs(dl.logger, level="WARNING"):
+            self.assertIsNone(await orc.adquirir(2048))
+        self.assertEqual(orc.usado, 2048)
+
+    async def test_erro_ao_medir_escrito_e_conservador(self):
+        def falhar():
+            raise OSError("scan falhou")
+
+        livre = [10000]
+        orc = dl._OrcamentoTmp(teto_mb=8192, margem_mb=512, espera_max=0.05,
+                               livre_mb=lambda: livre[0], poll=0.01,
+                               escrito_mb=falhar)
+        self.assertEqual(await orc.adquirir(2048), 2048)
+        livre[0] = 3000
+        with self.assertLogs(dl.logger, level="WARNING"):
+            self.assertIsNone(await orc.adquirir(2048))
+        self.assertEqual(orc.usado, 2048)
+
+    async def test_teto_limita_quatro_reservas_mesmo_com_escrito(self):
+        medicoes = []
+        orc = dl._OrcamentoTmp(
+            teto_mb=8192, margem_mb=512, espera_max=0.05,
+            livre_mb=lambda: 100000, poll=0.01,
+            escrito_mb=lambda: medicoes.append(1) or 8192)
+        for _ in range(4):
+            self.assertEqual(await orc.adquirir(2048), 2048)
+        with self.assertLogs(dl.logger, level="WARNING"):
+            self.assertIsNone(await orc.adquirir(2048))
+        self.assertEqual(orc.usado, 8192)
+        self.assertEqual(medicoes, [])
+
+    async def test_livre_none_nao_libera_nem_mede_escrito(self):
+        medicoes = []
+        orc = dl._OrcamentoTmp(
+            teto_mb=8192, margem_mb=512, espera_max=0.05,
+            livre_mb=lambda: None, poll=0.01,
+            escrito_mb=lambda: medicoes.append(1) or 8192)
+        orc.usado = 2048
+        with self.assertLogs(dl.logger, level="WARNING"):
+            self.assertIsNone(await orc.adquirir(2048))
+        self.assertEqual(orc.usado, 2048)
+        self.assertEqual(medicoes, [])
+
+    def test_escrito_bot_soma_so_downloads(self):
+        with tempfile.TemporaryDirectory() as raiz:
+            download = Path(raiz, "bot-download-abc")
+            download.mkdir()
+            (download / "parte").write_bytes(b"x" * (2 * 1024 * 1024))
+            sub = download / "sub"
+            sub.mkdir()
+            (sub / "outra").write_bytes(b"x" * (1024 * 1024))
+            with open(download / "esparso", "wb") as f:
+                f.truncate(8 * 1024 * 1024)
+            for nome in ("bot-kang-abc", "bot-backup-abc",
+                         "bot-restore-abc", "bot-voz-abc", "outro"):
+                pasta = Path(raiz, nome)
+                pasta.mkdir()
+                (pasta / "grande").write_bytes(b"x" * (8 * 1024 * 1024))
+            (Path(raiz) / "bot-download-arquivo").write_bytes(
+                b"x" * (8 * 1024 * 1024))
+            with patch.object(dl, "_tmp_dir", return_value=raiz):
+                self.assertEqual(dl._escrito_bot_mb(), 3)
 
     async def test_aguarda_espaco_liberar(self):
         livre = [1000]
