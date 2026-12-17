@@ -6,7 +6,7 @@ Bot de Telegram para downloads, figurinhas, consultas e jogos. Use `/help` no bo
 
 O instalador do projeto foi preparado para uma VM Oracle Ampere A1 com Ubuntu 22.04 ou 24.04. É necessário ter Git, acesso ao repositório por SSH e um usuário com permissão de `sudo`.
 
-O repositório é privado, então crie e cadastre a chave SSH **antes** do clone (o script `oracle/git-ssh.sh` só existe depois de clonar). Execute com o usuário que será responsável pelo bot:
+Crie e cadastre a chave SSH **antes** do clone (o script `oracle/git-ssh.sh` só existe depois de clonar); ela é usada no clone e nas atualizações da VM. Execute com o usuário que será responsável pelo bot:
 
 ```bash
 mkdir -p ~/.ssh && chmod 700 ~/.ssh
